@@ -406,7 +406,11 @@ export default function DocsPage() {
     let bodyDocuments = 0;
     const version = currentVersion || activeRef || 'default';
     const profileKey = `${version}@${profile.bodyBudget}-${profile.maxBodyDocuments}-${profile.maxFileSize}`;
-    const cacheKey = provider.kind === 'local' ? null : searchIndexCacheKey(provider.kind, owner, repository, profileKey, scope || '');
+    const cacheKey = provider.kind === 'local'
+      ? localMode === 'git' && localId
+        ? searchIndexCacheKey('local-git', localId, repository, profileKey, scope || '')
+        : null
+      : searchIndexCacheKey(provider.kind, owner, repository, profileKey, scope || '');
     setSearchQuery(''); setSearchResults([]); setSearchError(null); setSearchNotice(null);
     setIndexedCount(0); setIndexTotal(documents.length); setIndexing(true);
 
@@ -468,11 +472,11 @@ export default function DocsPage() {
       await Promise.all(Array.from({ length: Math.min(profile.concurrency, documents.length) }, indexingWorker));
       if (cancelled) return;
       setSearchError(failed ? `${failed} 个文档读取失败，其余文档仍可搜索。` : null);
-      indexWorker.postMessage({ type: 'finish', cacheable: provider.kind !== 'local', degradedCount: failed + skipped });
+      indexWorker.postMessage({ type: 'finish', cacheable: Boolean(cacheKey), degradedCount: failed + skipped });
     };
     void buildIndex();
     return () => { cancelled = true; indexWorker.terminate(); if (searchWorker.current === indexWorker) searchWorker.current = null; };
-  }, [activeRef, currentVersion, owner, provider, repository, scope, tree]);
+  }, [activeRef, currentVersion, localId, localMode, owner, provider, repository, scope, tree]);
 
   useEffect(() => {
     const query = searchQuery.trim();

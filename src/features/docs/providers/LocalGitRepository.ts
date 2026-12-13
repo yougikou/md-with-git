@@ -27,6 +27,18 @@ function oidFromBytes(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+async function mapConcurrent<T, R>(items: T[], concurrency: number, map: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await map(items[index]);
+    }
+  }));
+  return results;
+}
+
 interface GitTreeEntry {
   mode: string;
   path: string;
@@ -50,9 +62,35 @@ export class LocalGitRepository {
   private readonly dir = '/local-repository';
   private readonly gitdir = '/local-repository/.git';
   private readonly fs;
+  private readonly gitCache = {};
+  private readonly files = new Set<string>();
+  private readonly directoryEntries = new Map<string, Set<string>>();
+  private readonly historyCache = new Map<string, ReturnType<Awaited<ReturnType<typeof getBrowserGit>>['log']>>();
   private lastReadFailure?: string;
 
-  constructor(private readonly readLocalFile: ReadLocalFile, private readonly listLocalFiles: ListLocalFiles) {
+  constructor(private readonly readLocalFile: ReadLocalFile, listLocalFiles: ListLocalFiles) {
+    // isomorphic-git calls stat/readdir for many object reads. Re-scanning every
+    // selected browser File for each call made those operations quadratic in the
+    // size of a local repository (especially visible while reading file history).
+    for (const rawPath of listLocalFiles()) {
+      const path = normalize(rawPath);
+      if (!path) continue;
+      this.files.add(path);
+      const parts = path.split('/');
+      let parent = '';
+      for (let index = 0; index < parts.length; index += 1) {
+        const name = parts[index];
+        let children = this.directoryEntries.get(parent);
+        if (!children) {
+          children = new Set<string>();
+          this.directoryEntries.set(parent, children);
+        }
+        children.add(name);
+        if (index < parts.length - 1) {
+          parent = parent ? `${parent}/${name}` : name;
+        }
+      }
+    }
     const readFile = async (path: string, options?: { encoding?: string } | string) => {
       const relativePath = this.relativePath(path);
       let bytes: Uint8Array | null;
@@ -72,23 +110,15 @@ export class LocalGitRepository {
     const stat = async (path: string): Promise<LocalStat> => {
       const relative = this.relativePath(path);
       if (!relative) return { isFile: () => false, isDirectory: () => true };
-      const files = [...this.listLocalFiles()].map(normalize);
-      if (files.includes(relative)) return { isFile: () => true, isDirectory: () => false };
-      if (files.some((file) => file.startsWith(`${relative}/`))) return { isFile: () => false, isDirectory: () => true };
+      if (this.files.has(relative)) return { isFile: () => true, isDirectory: () => false };
+      if (this.directoryEntries.has(relative)) return { isFile: () => false, isDirectory: () => true };
       throw missingPath(relative);
     };
     const readdir = async (path: string): Promise<string[]> => {
       const relative = this.relativePath(path);
-      const prefix = relative ? `${relative}/` : '';
-      const names = new Set<string>();
-      for (const file of this.listLocalFiles()) {
-        const normalized = normalize(file);
-        if (!normalized.startsWith(prefix)) continue;
-        const remainder = normalized.slice(prefix.length);
-        const name = remainder.split('/')[0];
-        if (name) names.add(name);
-      }
-      return [...names];
+      const children = this.directoryEntries.get(relative);
+      if (!children && relative) throw missingPath(relative);
+      return [...(children || [])];
     };
     const readOnly = async () => { throw new Error('本地 Git Provider 是只读的。'); };
     this.fs = { promises: { readFile, readdir, stat, lstat: stat, readlink: readOnly, writeFile: readOnly, unlink: readOnly, mkdir: readOnly, rmdir: readOnly, symlink: readOnly } };
@@ -101,7 +131,10 @@ export class LocalGitRepository {
   }
 
   private options() {
-    return { fs: this.fs, dir: this.dir, gitdir: this.gitdir };
+    // isomorphic-git caches parsed pack indexes here. Keeping it for the life
+    // of this immutable local repository avoids reparsing every .idx file for
+    // each object read during tree loading and file history traversal.
+    return { fs: this.fs, dir: this.dir, gitdir: this.gitdir, cache: this.gitCache };
   }
 
   async isRepository(): Promise<boolean> {
@@ -164,21 +197,25 @@ export class LocalGitRepository {
   async getRefs(): Promise<RepositoryRef[]> {
     const git = await getBrowserGit();
     const options = this.options();
-    const branchNames = await git.listBranches(options);
-    const tagNames = await git.listTags(options);
-    const currentBranch = await git.currentBranch({ ...options, fullname: false });
-    const refs: RepositoryRef[] = [];
-    for (const name of branchNames) refs.push({ name, type: 'branch', sha: await this.resolve(`refs/heads/${name}`), isDefault: name === currentBranch });
-    for (const name of tagNames) refs.push({ name, type: 'tag', sha: await this.resolve(`refs/tags/${name}`) });
+    const [branchNames, tagNames, currentBranch] = await Promise.all([
+      git.listBranches(options),
+      git.listTags(options),
+      git.currentBranch({ ...options, fullname: false }),
+    ]);
+    const refs = await mapConcurrent([
+      ...branchNames.map((name) => ({ name, type: 'branch' as const, ref: `refs/heads/${name}` })),
+      ...tagNames.map((name) => ({ name, type: 'tag' as const, ref: `refs/tags/${name}` })),
+    ], 8, async ({ name, type, ref }) => ({ name, type, sha: await this.resolve(ref), ...(type === 'branch' ? { isDefault: name === currentBranch } : {}) }));
     if (!refs.some((ref) => ref.isDefault)) {
       refs.unshift({ name: 'HEAD', type: 'branch' as const, sha: await this.resolve('HEAD'), isDefault: true });
     }
     return refs;
   }
 
-  async listFiles(ref?: string): Promise<string[]> {
+  async listFiles(ref?: string, rootPath = ''): Promise<string[]> {
     this.lastReadFailure = undefined;
     const files: string[] = [];
+    const root = normalize(rootPath);
     const visit = async (treeOid: string, prefix = ''): Promise<void> => {
       const entries = await this.readTreeEntries(treeOid);
       for (const entry of entries) {
@@ -188,7 +225,18 @@ export class LocalGitRepository {
       }
     };
     try {
-      await visit(await this.treeOidForRef(ref || 'HEAD'));
+      let treeOid = await this.treeOidForRef(ref || 'HEAD');
+      if (root) {
+        const parts = root.split('/');
+        for (let index = 0; index < parts.length; index += 1) {
+          const part = parts[index];
+          const entry = (await this.readTreeEntries(treeOid)).find((candidate) => candidate.path === part);
+          if (!entry) return [];
+          if (entry.mode !== '40000') return index === parts.length - 1 ? [root] : [];
+          treeOid = entry.oid;
+        }
+      }
+      await visit(treeOid, root);
     } catch (reason) {
       const detail = this.lastReadFailure ? `；无法读取 ${this.lastReadFailure}` : '';
       throw new Error(`${reason instanceof Error ? reason.message : String(reason)}${detail}`);
@@ -216,7 +264,24 @@ export class LocalGitRepository {
 
   async log(path: string, ref?: string, limit = 20) {
     const git = await getBrowserGit();
-    return git.log({ ...this.options(), ref: ref || 'HEAD', filepath: normalize(path), depth: limit });
+    const resolvedRef = await this.resolve(ref || 'HEAD');
+    const normalizedPath = normalize(path);
+    const key = `${resolvedRef}\0${normalizedPath}\0${limit}`;
+    const cached = this.historyCache.get(key);
+    if (cached) {
+      this.historyCache.delete(key);
+      this.historyCache.set(key, cached);
+      return cached;
+    }
+    const result = git.log({ ...this.options(), ref: resolvedRef, filepath: normalizedPath, depth: limit });
+    this.historyCache.set(key, result);
+    if (this.historyCache.size > 64) this.historyCache.delete(this.historyCache.keys().next().value!);
+    try {
+      return await result;
+    } catch (reason) {
+      this.historyCache.delete(key);
+      throw reason;
+    }
   }
 
   async compare(path: string, from: string, to: string): Promise<{ patch: string; message?: string }> {

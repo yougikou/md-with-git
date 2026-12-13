@@ -152,8 +152,8 @@ export class LocalFolderProvider implements RepositoryProvider {
     const gitRepository = await this.getGitRepository();
     if (gitRepository) {
       try {
-        const paths = await gitRepository.listFiles(input.ref);
-        return paths.filter((path) => !root || path === root || path.startsWith(`${root}/`)).map((path) => ({ path, type: 'file' as const }));
+        const paths = await gitRepository.listFiles(input.ref, root);
+        return paths.map((path) => ({ path, type: 'file' as const }));
       } catch (reason) {
         throw new Error(`无法读取本地 Git 文档树：${errorMessage(reason)}`);
       }

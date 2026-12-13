@@ -1,6 +1,6 @@
 {
   "name": "@md-with-git/viewer",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "type": "module",
   "packageManager": "pnpm@11.16.0",
   "repository": {
@@ -42,8 +42,9 @@
     "test:github-metadata": "node tests/github-provider-metadata-cache.mjs",
     "test:e2e": "playwright test --reporter=line",
     "test:local-folder": "node tests/local-folder-provider.mjs",
+    "test:local-git-scope-history": "node tests/local-git-scope-history.mjs",
     "test:local-git": "node tests/run-local-git-browser-regression.mjs",
-    "check": "pnpm typecheck && pnpm test:fixtures && pnpm test:github-provider && pnpm test:github-metadata && pnpm test:local-folder && pnpm test:e2e",
+    "check": "pnpm typecheck && pnpm test:fixtures && pnpm test:github-provider && pnpm test:github-metadata && pnpm test:local-folder && pnpm test:local-git-scope-history && pnpm test:e2e",
     "build:web": "tsc -b && vite build",
     "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.lib.json",
     "build": "pnpm build:web && pnpm build:lib",
