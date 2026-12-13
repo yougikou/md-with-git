@@ -24,7 +24,9 @@ try {
   URL.revokeObjectURL(assetUrl);
   URL.revokeObjectURL(nextAssetUrl);
   assert.deepEqual(await provider.getRefs(query), []);
-  assert.deepEqual(await provider.getFileHistory({ ...query, path: 'README.md', limit: 10 }), []);
+  const history = await provider.getFileHistory({ ...query, path: 'README.md', limit: 10 });
+  assert.deepEqual([...history], []);
+  assert.equal(history.incomplete, false);
 
   let permission = 'prompt';
   let permissionRequests = 0;

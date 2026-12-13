@@ -27,6 +27,7 @@ import { activateRepositoryAccessToken } from './accessTokens';
 import { LanguageSwitcher, useI18n } from '../../i18n';
 import { BrandMark } from './Branding';
 import { ResizableMarkdownTable, resizableMarkdownTableComponents } from './ResizableMarkdownTable';
+import { MetadataPanel } from './MetadataPanel';
 
 const githubProvider = new GitHubProvider();
 const bitbucketProvider = new BitbucketProvider();
@@ -53,15 +54,55 @@ async function waitUntilPageIsVisible(): Promise<void> {
   await new Promise<void>((resolve) => document.addEventListener('visibilitychange', () => resolve(), { once: true }));
 }
 
+const documentMemoryTtlMs = 30_000;
+const documentMemoryMaxEntries = 48;
+const documentMemoryMaxBytes = 12 * 1024 * 1024;
+const documentMemoryCache = new Map<string, { content: string; expiresAt: number; bytes: number }>();
+const documentInFlight = new Map<string, Promise<string>>();
+const providerCacheIds = new WeakMap<RepositoryProvider, number>();
+let nextProviderCacheId = 1;
+
+function documentMemoryKey(provider: RepositoryProvider, owner: string, repository: string, path: string, ref?: string): string {
+  let providerId = providerCacheIds.get(provider);
+  if (!providerId) { providerId = nextProviderCacheId++; providerCacheIds.set(provider, providerId); }
+  return `${providerId}:${documentCacheKey(provider.kind, { owner, repository, path, ref })}`;
+}
+
 async function readCachedDocument(provider: RepositoryProvider, owner: string, repository: string, path: string, ref?: string): Promise<string> {
   const query = { owner, repository, path, ref };
-  if (provider.kind === 'local') return provider.getFile(query);
-  const cacheKey = documentCacheKey(provider.kind, query);
-  const cached = await readMarkdownCache(cacheKey);
-  if (cached !== null) return cached;
-  const content = await provider.getFile(query);
-  await writeMarkdownCache(cacheKey, content);
-  return content;
+  const key = documentMemoryKey(provider, owner, repository, path, ref);
+  const memory = documentMemoryCache.get(key);
+  if (memory && memory.expiresAt > Date.now()) {
+    documentMemoryCache.delete(key);
+    documentMemoryCache.set(key, memory);
+    return memory.content;
+  }
+  if (memory) documentMemoryCache.delete(key);
+  const pending = documentInFlight.get(key);
+  if (pending) return pending;
+  const load = async () => {
+    if (provider.kind === 'local') return provider.getFile(query);
+    const persistentKey = documentCacheKey(provider.kind, query);
+    const cached = await readMarkdownCache(persistentKey);
+    if (cached !== null) return cached;
+    const content = await provider.getFile(query);
+    await writeMarkdownCache(persistentKey, content);
+    return content;
+  };
+  const request = load().then((content) => {
+    const bytes = new TextEncoder().encode(content).byteLength;
+    documentMemoryCache.set(key, { content, expiresAt: Date.now() + documentMemoryTtlMs, bytes });
+    let totalBytes = [...documentMemoryCache.values()].reduce((total, entry) => total + entry.bytes, 0);
+    while (documentMemoryCache.size > documentMemoryMaxEntries || totalBytes > documentMemoryMaxBytes) {
+      const oldestKey = documentMemoryCache.keys().next().value as string | undefined;
+      if (!oldestKey) break;
+      totalBytes -= documentMemoryCache.get(oldestKey)?.bytes || 0;
+      documentMemoryCache.delete(oldestKey);
+    }
+    return content;
+  }).finally(() => documentInFlight.delete(key));
+  documentInFlight.set(key, request);
+  return request;
 }
 
 function ErrorState({ message, actionHref = '/', actionLabel = '返回首页', onRetry, retrying = false }: { message: string; actionHref?: string; actionLabel?: string; onRetry?: () => void; retrying?: boolean }) {
@@ -214,7 +255,7 @@ function YamlRendererBlock({ name, source, registry, context }: { name: string; 
 }
 
 export default function DocsPage() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { '*': wildcard = '' } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
@@ -234,6 +275,7 @@ export default function DocsPage() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [tocCollapsed, setTocCollapsed] = useState(false);
   const [history, setHistory] = useState<Commit[]>([]);
+  const [historyIncomplete, setHistoryIncomplete] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [diff, setDiff] = useState<DiffResult | null>(null);
@@ -456,7 +498,7 @@ export default function DocsPage() {
           if (!cancelled) indexWorker.postMessage({ type: 'add', document: { path: documentNode.path, title: documentNode.title }, content: '' });
         } finally {
           completed += 1;
-          if (!cancelled) setIndexedCount(completed);
+          if (!cancelled && (completed % 8 === 0 || completed === documents.length)) setIndexedCount(completed);
         }
       }
     };
@@ -492,8 +534,8 @@ export default function DocsPage() {
   useEffect(() => {
     if (viewMode !== 'history' || !selectedDocument || !provider) return;
     let cancelled = false;
-    setHistoryLoading(true); setHistoryError(null); setHistory([]);
-    provider.getFileHistory({ owner, repository, path: selectedDocument.path, ref: activeRef, limit: 20 }).then((commits) => { if (!cancelled) setHistory(commits); }).catch((reason: unknown) => { if (!cancelled) setHistoryError(reason instanceof Error ? reason.message : '无法读取文件历史。'); }).finally(() => { if (!cancelled) setHistoryLoading(false); });
+    setHistoryLoading(true); setHistoryError(null); setHistory([]); setHistoryIncomplete(false);
+    provider.getFileHistory({ owner, repository, path: selectedDocument.path, ref: activeRef, limit: 20 }).then((result) => { if (!cancelled) { setHistory(result); setHistoryIncomplete(Boolean(result.incomplete)); } }).catch((reason: unknown) => { if (!cancelled) setHistoryError(reason instanceof Error ? reason.message : '无法读取文件历史。'); }).finally(() => { if (!cancelled) setHistoryLoading(false); });
     return () => { cancelled = true; };
   }, [activeRef, owner, provider, repository, selectedDocument, viewMode]);
 
@@ -501,8 +543,7 @@ export default function DocsPage() {
     if (viewMode !== 'diff' || !selectedDocument || !provider || !fromRef || !toRef) return;
     let cancelled = false;
     setDiffLoading(true); setDiffError(null); setDiff(null); setComparisonBefore(null); setComparisonAfter(null);
-    const readVersion = (ref: string) => provider.getFile({ owner, repository, path: selectedDocument.path, ref }).catch(() => '');
-    Promise.all([provider.compare({ owner, repository, path: selectedDocument.path, ref: activeRef, from: fromRef, to: toRef }), readVersion(fromRef), readVersion(toRef)]).then(([result, before, after]) => { if (!cancelled) { setDiff(result); setComparisonBefore(before); setComparisonAfter(after); } }).catch((reason: unknown) => { if (!cancelled) setDiffError(reason instanceof Error ? reason.message : '无法比较文档版本。'); }).finally(() => { if (!cancelled) setDiffLoading(false); });
+    provider.compare({ owner, repository, path: selectedDocument.path, ref: activeRef, from: fromRef, to: toRef }).then((result) => { if (!cancelled) { setDiff(result); setComparisonBefore(result.before ?? null); setComparisonAfter(result.after ?? null); } }).catch((reason: unknown) => { if (!cancelled) setDiffError(reason instanceof Error ? reason.message : '无法比较文档版本。'); }).finally(() => { if (!cancelled) setDiffLoading(false); });
     return () => { cancelled = true; };
   }, [activeRef, fromRef, owner, provider, repository, selectedDocument, toRef, viewMode]);
 
@@ -548,7 +589,7 @@ export default function DocsPage() {
   const isHistoricalVersion = viewMode === 'document' && searchParams.get('historyVersion') === '1';
   const hideDocumentDirectory = isHistoricalVersion || viewMode === 'history' || viewMode === 'diff';
   const diffViewError = viewMode === 'diff' && (!fromRef || !toRef) ? '请在 diff URL 中提供 from 和 to 两个版本，例如 ?from=abc123&to=def456。' : diffError;
-  const viewContent = viewMode === 'history' ? <HistoryView commits={history} loading={historyLoading} error={historyError} documentPath={selectedDocument.path} documentHref={documentHref} diffPath={diffPath} currentRef={currentVersion} sourceKind={sourceKind} /> : viewMode === 'diff' ? <DiffView diff={diff} before={comparisonBefore} after={comparisonAfter} provider={provider} owner={owner} repository={repository} documentPath={selectedDocument.path} loading={diffLoading} error={diffViewError} historyPath={historyPath} /> : contentLoading ? <div className="document-skeleton"><div /><div /><div /><div /></div> : contentError ? <div className="inline-error">{contentError}{localPermissionRequired && <button type="button" className="button button-primary" onClick={requestLocalReadPermission} disabled={localPermissionRequesting}>{localPermissionRequesting ? t('authorizing') : t('reauthorize')}</button>}</div> : !parsed ? <div className="document-skeleton"><div /><div /><div /><div /></div> : <><div className="document-meta"><span>{selectedDocument.path}</span>{activeRef && <span className="ref-badge">{activeRef.slice(0, 12)}</span>}<span className="document-actions"><Link to={historyPath}>{isHistoricalVersion ? t('returnToHistory') : t('history')}</Link></span></div><article ref={articleRef} className="markdown-body"><h1>{parsed.title}</h1><ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: 'warn', trust: false }]]} components={{ h1: () => null, h2: ({ node, ...props }) => <h2 id={tocIdForNode(tocByLine, node)} {...props} />, h3: ({ node, ...props }) => <h3 id={tocIdForNode(tocByLine, node)} {...props} />, h4: ({ node, ...props }) => <h4 id={tocIdForNode(tocByLine, node)} {...props} />, h5: ({ node, ...props }) => <h5 id={tocIdForNode(tocByLine, node)} {...props} />, h6: ({ node, ...props }) => <h6 id={tocIdForNode(tocByLine, node)} {...props} />, table: ({ node, children, ...props }) => <ResizableMarkdownTable key={`${selectedDocument.path}:${node?.position?.start.offset || 0}`} tableKey={`${selectedDocument.path}:${node?.position?.start.offset || 0}`} {...props}>{children}</ResizableMarkdownTable>, ...resizableMarkdownTableComponents, a: ({ href, children, ...props }) => <a href={href} {...props} target={href?.startsWith('http') ? '_blank' : undefined} rel={href?.startsWith('http') ? 'noreferrer' : undefined}>{children}</a>, img: ({ src, alt, ...props }) => provider ? <MarkdownImage src={src} alt={alt} provider={provider} owner={owner} repository={repository} documentPath={selectedDocument.path} assetRef={activeRef} {...props} /> : null, code: ({ className, children, node, ...props }) => { const language = className?.replace('language-', ''); const meta = readCodeMeta(node); const rendererName = language === 'yaml' ? rendererNameFromMeta(meta) : undefined; const CodeRenderer = language ? rendererRegistry.getCodeBlockRenderer(language) : undefined; const codeSource = String(children).replace(/\n$/, ''); const context = { documentPath: selectedDocument.path, repository, ref: activeRef, scope }; if (rendererName) return <YamlRendererBlock name={rendererName} source={codeSource.trim()} registry={rendererRegistry} context={context} />; if (CodeRenderer && language) return <CodeRenderer source={codeSource} language={language} meta={meta} context={context} />; return <code className={`${className || ''} code-inline`} data-language={language} {...props}>{children}</code>; } }}>{parsed.content}</ReactMarkdown></article></>;
+  const viewContent = viewMode === 'history' ? <HistoryView commits={history} incomplete={historyIncomplete} loading={historyLoading} error={historyError} documentPath={selectedDocument.path} documentHref={documentHref} diffPath={diffPath} currentRef={currentVersion} sourceKind={sourceKind} /> : viewMode === 'diff' ? <DiffView diff={diff} before={comparisonBefore} after={comparisonAfter} provider={provider} owner={owner} repository={repository} documentPath={selectedDocument.path} loading={diffLoading} error={diffViewError} historyPath={historyPath} /> : contentLoading ? <div className="document-skeleton"><div /><div /><div /><div /></div> : contentError ? <div className="inline-error">{contentError}{localPermissionRequired && <button type="button" className="button button-primary" onClick={requestLocalReadPermission} disabled={localPermissionRequesting}>{localPermissionRequesting ? t('authorizing') : t('reauthorize')}</button>}</div> : !parsed ? <div className="document-skeleton"><div /><div /><div /><div /></div> : <><div className="document-meta"><span>{selectedDocument.path}</span>{activeRef && <span className="ref-badge">{activeRef.slice(0, 12)}</span>}<span className="document-actions"><Link to={historyPath}>{isHistoricalVersion ? t('returnToHistory') : t('history')}</Link></span></div><article ref={articleRef} className="markdown-body"><h1>{parsed.title}</h1><MetadataPanel frontmatter={parsed.frontmatter} documentPath={selectedDocument.path} locale={locale} /><ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: 'warn', trust: false }]]} components={{ h1: () => null, h2: ({ node, ...props }) => <h2 id={tocIdForNode(tocByLine, node)} {...props} />, h3: ({ node, ...props }) => <h3 id={tocIdForNode(tocByLine, node)} {...props} />, h4: ({ node, ...props }) => <h4 id={tocIdForNode(tocByLine, node)} {...props} />, h5: ({ node, ...props }) => <h5 id={tocIdForNode(tocByLine, node)} {...props} />, h6: ({ node, ...props }) => <h6 id={tocIdForNode(tocByLine, node)} {...props} />, table: ({ node, children, ...props }) => <ResizableMarkdownTable key={`${selectedDocument.path}:${node?.position?.start.offset || 0}`} tableKey={`${selectedDocument.path}:${node?.position?.start.offset || 0}`} {...props}>{children}</ResizableMarkdownTable>, ...resizableMarkdownTableComponents, a: ({ href, children, ...props }) => <a href={href} {...props} target={href?.startsWith('http') ? '_blank' : undefined} rel={href?.startsWith('http') ? 'noreferrer' : undefined}>{children}</a>, img: ({ src, alt, ...props }) => provider ? <MarkdownImage src={src} alt={alt} provider={provider} owner={owner} repository={repository} documentPath={selectedDocument.path} assetRef={activeRef} {...props} /> : null, code: ({ className, children, node, ...props }) => { const language = className?.replace('language-', ''); const meta = readCodeMeta(node); const rendererName = language === 'yaml' ? rendererNameFromMeta(meta) : undefined; const CodeRenderer = language ? rendererRegistry.getCodeBlockRenderer(language) : undefined; const codeSource = String(children).replace(/\n$/, ''); const context = { documentPath: selectedDocument.path, repository, ref: activeRef, scope }; if (rendererName) return <YamlRendererBlock name={rendererName} source={codeSource.trim()} registry={rendererRegistry} context={context} />; if (CodeRenderer && language) return <CodeRenderer source={codeSource} language={language} meta={meta} context={context} />; return <code className={`${className || ''} code-inline`} data-language={language} {...props}>{children}</code>; } }}>{parsed.content}</ReactMarkdown></article></>;
   const search = { query: searchQuery, results: searchResults, indexing, indexedCount, indexTotal, error: searchError, notice: searchNotice, onQueryChange: setSearchQuery, onResultSelect: openDocument };
   const documentFooter = viewMode === 'document' && !contentLoading && !contentError && parsed && <div className="document-footer"><span>Powered by Git MD Viewer</span><span className="footer-note">{refs.length > 0 ? 'Local Git · read-only' : sourceKind === 'local' ? 'Local folder · read-only' : `${sourceKind} · ${scope}`}</span></div>;
   return <div className="docs-shell"><Topbar owner={owner} repository={repository} scope={scope} source={sourceKind} localMode={localMode} showMenu={!hideDocumentDirectory} onMenu={() => setSidebarOpen(true)} menuExpanded={sidebarOpen} menuButtonRef={menuButtonRef} search={search} /><div className={`docs-layout ${!hideDocumentDirectory && sidebarOpen ? 'sidebar-visible' : ''}`}>{!hideDocumentDirectory && <><button type="button" className="sidebar-backdrop" onClick={closeSidebar} aria-label={t('closeDirectory')} /><Sidebar tree={tree} activePath={activePath} expandedPaths={expandedPaths} onNavigate={openDocument} onToggle={toggleSection} sources={workspaceSources} activeSourceId={activeSourceId} onSelectSource={selectWorkspaceSource} onClose={closeSidebar} collapsed={sidebarCollapsed} onCollapseToggle={() => setSidebarCollapsed((value) => !value)} containerRef={sidebarRef} /></>}<main className="docs-main"><div className={`document-wrap ${viewMode === 'diff' ? 'diff-document-wrap' : ''} ${hasToc ? 'has-table-of-contents' : ''} ${hasToc && tocCollapsed ? 'toc-collapsed' : ''} ${!hideDocumentDirectory && sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>{hasToc ? <div className="document-content-layout"><div className="document-content">{viewContent}{documentFooter}</div><DocumentToc collapsed={tocCollapsed} navRef={tocNavRef} onToggle={() => setTocCollapsed((value) => !value)} label={t('tocTitle')} collapseLabel={t('tocCollapse')} expandLabel={t('tocExpand')} /></div> : <>{viewContent}{documentFooter}</>}</div></main></div></div>;

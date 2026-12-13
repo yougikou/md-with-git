@@ -63,6 +63,8 @@ test('本地 Git 文档空间支持搜索、移动目录、History 与 Diff', as
   await expect(result).toBeVisible();
   await result.click();
   await expect(page.getByRole('heading', { name: '本地文档开始使用' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '更新履历' })).toBeVisible();
+  await expect(page.getByText('初始文档阅读体验')).toBeVisible();
   await expect(page.locator('.mermaid-diagram svg[aria-roledescription="flowchart-elk"]')).toBeVisible({ timeout: 30_000 });
 
   await page.setViewportSize({ width: 390, height: 844 });
@@ -76,6 +78,12 @@ test('本地 Git 文档空间支持搜索、移动目录、History 与 Diff', as
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.getByRole('link', { name: '历史记录' }).click();
   await expect(page.getByText('docs: add history fixture')).toBeVisible();
+  await page.getByRole('link', { name: '查看该历史版本' }).first().click();
+  await expect(page).toHaveURL(/historyVersion=1/);
+  await page.getByRole('link', { name: '返回历史一览' }).click();
+  await expect(page).toHaveURL(/\/history(?:\?|$)/);
+  await expect(page.getByText('docs: add history fixture')).toBeVisible();
+
   const compareLinks = page.getByRole('link', { name: '与当前版本比较' });
   await expect(compareLinks).toHaveCount(2);
   const diffHref = await compareLinks.nth(1).getAttribute('href');
@@ -84,6 +92,12 @@ test('本地 Git 文档空间支持搜索、移动目录、History 与 Diff', as
   expect(diffUrl.pathname).toContain('/diff');
   expect(diffUrl.searchParams.get('from')).toBeTruthy();
   expect(diffUrl.searchParams.get('to')).toBeTruthy();
+  await compareLinks.nth(1).click();
+  await expect(page).toHaveURL(/\/diff\?/);
+  const returnToHistory = page.getByRole('link', { name: '返回历史' });
+  await returnToHistory.click({ force: true });
+  await expect(page).toHaveURL(/\/history(?:\?|$)/);
+  await expect(page.getByText('docs: add history fixture')).toBeVisible();
 });
 
 test('第一阶段的目录、目录折叠、表格与 Mermaid 交互可访问', async ({ page }) => {

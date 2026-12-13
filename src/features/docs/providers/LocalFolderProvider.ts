@@ -1,5 +1,5 @@
 import type {
-  AssetQuery, Commit, CompareQuery, DiffResult, FileQuery, HistoryQuery, RepositoryEntry, RepositoryProvider, RepositoryRef, TreeQuery,
+  AssetQuery, Commit, CompareQuery, DiffResult, FileQuery, HistoryQuery, HistoryResult, RepositoryEntry, RepositoryProvider, RepositoryRef, TreeQuery,
 } from '../types';
 import type { LocalFolderSelection } from '../LocalFolderPicker';
 import { loadLocalFolderHandles, saveLocalFolderHandles } from '../localPersistence';
@@ -215,11 +215,11 @@ export class LocalFolderProvider implements RepositoryProvider {
     return createAssetUrl(fileObject);
   }
 
-  async getFileHistory(input: HistoryQuery): Promise<Commit[]> {
+  async getFileHistory(input: HistoryQuery): Promise<HistoryResult> {
     const gitRepository = await this.getGitRepository();
-    if (!gitRepository) return [];
-    const commits = await gitRepository.log(input.path, input.ref, input.limit || 20);
-    return commits.map((entry) => ({ sha: entry.oid, message: entry.commit.message.split('\n')[0], author: entry.commit.author.name || 'Unknown', date: new Date(entry.commit.author.timestamp * 1000).toISOString() }));
+    if (!gitRepository) return Object.assign([] as Commit[], { incomplete: false });
+    const result = await gitRepository.log(input.path, input.ref, input.limit || 20);
+    return Object.assign(result.commits.map((entry) => ({ sha: entry.oid, message: entry.commit.message, author: entry.commit.author.name || 'Unknown', date: new Date(entry.commit.author.timestamp * 1000).toISOString() })), { incomplete: result.incomplete });
   }
 
   async compare(input: CompareQuery): Promise<DiffResult> {

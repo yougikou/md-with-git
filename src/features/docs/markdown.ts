@@ -1,4 +1,5 @@
 import type { DocumentFrontmatter, ParsedMarkdown } from './types';
+import { parse as parseYaml } from 'yaml';
 
 function scalar(value: string): string | number | boolean {
   const normalized = value.trim().replace(/^['"]|['"]$/g, '');
@@ -8,18 +9,28 @@ function scalar(value: string): string | number | boolean {
   return normalized;
 }
 
+function parseFrontmatterValues(value: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = parseYaml(value);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return Object.fromEntries(Object.entries(parsed));
+  } catch {
+    // Keep malformed frontmatter readable by falling back to the original scalar parser.
+  }
+  const fallback: Record<string, unknown> = {};
+  for (const line of value.split(/\r?\n/)) {
+    const separator = line.indexOf(':');
+    if (separator < 1) continue;
+    const key = line.slice(0, separator).trim();
+    if (key) fallback[key] = scalar(line.slice(separator + 1));
+  }
+  return fallback;
+}
+
 export function parseFrontmatter(source: string): ParsedMarkdown {
   const match = source.match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
-  const frontmatter: DocumentFrontmatter = {};
+  let frontmatter: DocumentFrontmatter = {};
   const content = match ? source.slice(match[0].length) : source;
-  if (match) {
-    for (const line of match[1].split('\n')) {
-      const separator = line.indexOf(':');
-      if (separator < 1) continue;
-      const key = line.slice(0, separator).trim();
-      frontmatter[key] = scalar(line.slice(separator + 1));
-    }
-  }
+  if (match) frontmatter = parseFrontmatterValues(match[1]) as DocumentFrontmatter;
   const heading = content.match(/^\s*#\s+(.+?)\s*#*\s*$/m)?.[1].trim();
   const title = typeof frontmatter.title === 'string' && frontmatter.title ? frontmatter.title : heading || '未命名文档';
   return { content, frontmatter, title };

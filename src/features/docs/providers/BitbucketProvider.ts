@@ -1,8 +1,9 @@
 import type {
-  AssetQuery, Commit, CompareQuery, DiffResult, FileQuery, HistoryQuery, RepositoryEntry, RepositoryProvider, RepositoryRef, TreeQuery,
+  AssetQuery, CompareQuery, DiffResult, FileQuery, HistoryQuery, HistoryResult, RepositoryEntry, RepositoryProvider, RepositoryRef, TreeQuery,
 } from '../types';
 import { getAccessToken } from '../accessTokens';
 import { createAssetUrl } from '../assetUrls';
+import { readRepositoryMetadataCache, writeRepositoryMetadataCache } from '../cache';
 
 interface BitbucketPage<T> {
   values: T[];
@@ -32,6 +33,22 @@ interface BitbucketCommit {
 export class BitbucketProvider implements RepositoryProvider {
   readonly kind = 'bitbucket' as const;
   private readonly apiBase = 'https://api.bitbucket.org/2.0';
+  private readonly treeCache = new Map<string, { value: RepositoryEntry[]; expiresAt: number }>();
+  private readonly refsCache = new Map<string, { value: RepositoryRef[]; expiresAt: number }>();
+
+  private readCache<T>(cache: Map<string, { value: T; expiresAt: number }>, key: string): T | undefined {
+    const entry = cache.get(key);
+    if (!entry || entry.expiresAt <= Date.now()) { cache.delete(key); return undefined; }
+    cache.delete(key);
+    cache.set(key, entry);
+    return entry.value;
+  }
+
+  private writeCache<T>(cache: Map<string, { value: T; expiresAt: number }>, key: string, value: T): T {
+    cache.set(key, { value, expiresAt: Date.now() + 60_000 });
+    while (cache.size > 24) cache.delete(cache.keys().next().value as string);
+    return value;
+  }
 
   private headers(accept: string): HeadersInit {
     const token = getAccessToken('bitbucket');
@@ -66,21 +83,43 @@ export class BitbucketProvider implements RepositoryProvider {
   async getTree(input: TreeQuery): Promise<RepositoryEntry[]> {
     const ref = input.ref || 'main';
     const rootPath = input.rootPath ? `${input.rootPath.replace(/^\/+|\/+$/g, '')}/` : '';
+    const cacheKey = `${getAccessToken('bitbucket') || 'public'}:${input.owner}:${input.repository}:${ref}:${rootPath}`;
+    const cached = this.readCache(this.treeCache, cacheKey);
+    if (cached) return cached;
+    const persistentKey = !getAccessToken('bitbucket') ? `bitbucket:tree:${cacheKey}` : undefined;
+    if (persistentKey) {
+      const persisted = await readRepositoryMetadataCache<RepositoryEntry[]>(persistentKey);
+      if (persisted) return this.writeCache(this.treeCache, cacheKey, persisted);
+    }
     const url = `${this.repo(input)}/src/${encodeURIComponent(ref)}/${rootPath}?max_depth=50&pagelen=100`;
     const entries = await this.paged<BitbucketSourceEntry>(url);
-    return entries.map((entry) => ({ path: entry.path.startsWith(rootPath) ? entry.path : `${rootPath}${entry.path}`, type: entry.type === 'commit_directory' ? 'directory' : 'file', sha: entry.commit?.hash, size: entry.size }));
+    const tree = entries.map((entry) => ({ path: entry.path.startsWith(rootPath) ? entry.path : `${rootPath}${entry.path}`, type: entry.type === 'commit_directory' ? 'directory' as const : 'file' as const, sha: entry.commit?.hash, size: entry.size }));
+    const result = this.writeCache(this.treeCache, cacheKey, tree);
+    if (persistentKey) void writeRepositoryMetadataCache(persistentKey, result);
+    return result;
   }
 
   async getRefs(input: TreeQuery): Promise<RepositoryRef[]> {
+    const cacheKey = `${getAccessToken('bitbucket') || 'public'}:${input.owner}:${input.repository}`;
+    const cached = this.readCache(this.refsCache, cacheKey);
+    if (cached) return cached;
+    const persistentKey = !getAccessToken('bitbucket') ? `bitbucket:refs:${cacheKey}` : undefined;
+    if (persistentKey) {
+      const persisted = await readRepositoryMetadataCache<RepositoryRef[]>(persistentKey);
+      if (persisted) return this.writeCache(this.refsCache, cacheKey, persisted);
+    }
     const [repository, branches, tags] = await Promise.all([
       this.request<{ mainbranch?: { name?: string } }>(this.repo(input)),
       this.paged<BitbucketRef>(`${this.repo(input)}/refs/branches?pagelen=100`),
       this.paged<BitbucketRef>(`${this.repo(input)}/refs/tags?pagelen=100`),
     ]);
-    return [
+    const refs = [
       ...branches.map((ref) => ({ name: ref.name, type: 'branch' as const, sha: ref.target?.hash, isDefault: ref.name === repository.mainbranch?.name })),
       ...tags.map((ref) => ({ name: ref.name, type: 'tag' as const, sha: ref.target?.hash })),
     ];
+    const result = this.writeCache(this.refsCache, cacheKey, refs);
+    if (persistentKey) void writeRepositoryMetadataCache(persistentKey, result);
+    return result;
   }
 
   async getFile(input: FileQuery): Promise<string> {
@@ -99,16 +138,35 @@ export class BitbucketProvider implements RepositoryProvider {
     return createAssetUrl(await response.blob());
   }
 
-  async getFileHistory(input: HistoryQuery): Promise<Commit[]> {
+  async getFileHistory(input: HistoryQuery): Promise<HistoryResult> {
     const ref = input.ref || 'main';
-    const data = await this.paged<BitbucketCommit>(`${this.repo(input)}/filehistory/${encodeURIComponent(ref)}/${input.path.split('/').map(encodeURIComponent).join('/')}?pagelen=${input.limit || 20}`);
-    return data.map((commit) => ({ sha: commit.hash, message: commit.message?.split('\n')[0] || '', author: commit.author?.raw || 'Unknown', date: commit.date || '', url: commit.links?.html?.href }));
+    const limit = input.limit || 20;
+    const page = await this.request<BitbucketPage<BitbucketCommit>>(`${this.repo(input)}/filehistory/${encodeURIComponent(ref)}/${input.path.split('/').map(encodeURIComponent).join('/')}?pagelen=${limit}`);
+    return Object.assign(page.values.slice(0, limit).map((commit) => ({ sha: commit.hash, message: commit.message?.split('\n')[0] || '', author: commit.author?.raw || 'Unknown', date: commit.date || '', url: commit.links?.html?.href })), { incomplete: Boolean(page.next) });
   }
 
   async compare(input: CompareQuery): Promise<DiffResult> {
-    const response = await fetch(`${this.repo(input)}/diff/${encodeURIComponent(input.to)}?from=${encodeURIComponent(input.from)}`, { headers: this.headers('text/plain') });
-    if (!response.ok) throw new Error(`Bitbucket 版本比较失败（${response.status}）。`);
-    const patch = await response.text();
-    return { from: input.from, to: input.to, path: input.path, patch, message: patch.trim() ? undefined : '这两个版本之间没有可显示的差异。' };
+    // Resolve both refs first so a missing commit isn't mistaken for a missing
+    // file. Reading just the selected file avoids downloading a full repo diff.
+    await Promise.all([input.from, input.to].map((ref) => this.request(`${this.repo(input)}/commit/${encodeURIComponent(ref)}`)));
+    const readVersion = async (ref: string): Promise<string | null> => {
+      try { return await this.getFile({ ...input, ref }); }
+      catch (reason) {
+        if (reason instanceof Error && reason.message.includes('(404)')) return null;
+        throw reason;
+      }
+    };
+    const [before, after] = await Promise.all([readVersion(input.from), readVersion(input.to)]);
+    if (before === null && after === null) throw new Error(`文件“${input.path}”在两个版本中都不存在，无法比较。`);
+    const patch = createTextPatch(input.path, before || '', after || '');
+    const same = before !== null && after !== null && before === after;
+    return { from: input.from, to: input.to, path: input.path, patch, before, after, status: before === null ? 'added' : after === null ? 'removed' : same ? 'unchanged' : 'changed', message: same ? '两个版本的文件内容完全相同。' : patch ? undefined : '文件存在状态发生变化，但没有可显示的文本行差异。' };
   }
+}
+
+function createTextPatch(path: string, before: string, after: string): string {
+  if (before === after) return '';
+  const oldLines = before ? before.replace(/\r\n/g, '\n').split('\n') : [];
+  const newLines = after ? after.replace(/\r\n/g, '\n').split('\n') : [];
+  return [`--- a/${path}`, `+++ b/${path}`, `@@ -1,${oldLines.length} +1,${newLines.length} @@`, ...oldLines.map((line) => `-${line}`), ...newLines.map((line) => `+${line}`)].join('\n');
 }

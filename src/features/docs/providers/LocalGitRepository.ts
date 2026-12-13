@@ -1,6 +1,21 @@
 import { getBrowserGit } from './isomorphicGitBrowser';
 import type { RepositoryRef } from '../types';
 
+interface ParsedCommit {
+  oid: string;
+  tree: string;
+  parents: string[];
+  message: string;
+  author: string;
+  timestamp: number;
+  authorTimestamp: number;
+}
+
+interface LocalHistoryResult {
+  commits: Array<{ oid: string; commit: { message: string; author: { name: string; timestamp: number } } }>;
+  incomplete: boolean;
+}
+
 type ReadLocalFile = (path: string) => Promise<Uint8Array | null>;
 type ListLocalFiles = () => Iterable<string>;
 
@@ -20,6 +35,12 @@ function decode(bytes: Uint8Array): string {
 function missingPath(path: string): Error & { code: 'ENOENT' } {
   const error = new Error(`本地 Git 路径不存在：${path}`) as Error & { code: 'ENOENT' };
   error.code = 'ENOENT';
+  return error;
+}
+
+function missingGitPath(path: string): Error & { code: 'EMISSINGGITPATH' } {
+  const error = new Error(`本地 Git 文件不存在：${path}`) as Error & { code: 'EMISSINGGITPATH' };
+  error.code = 'EMISSINGGITPATH';
   return error;
 }
 
@@ -65,7 +86,7 @@ export class LocalGitRepository {
   private readonly gitCache = {};
   private readonly files = new Set<string>();
   private readonly directoryEntries = new Map<string, Set<string>>();
-  private readonly historyCache = new Map<string, ReturnType<Awaited<ReturnType<typeof getBrowserGit>>['log']>>();
+  private readonly historyCache = new Map<string, Promise<LocalHistoryResult>>();
   private lastReadFailure?: string;
 
   constructor(private readonly readLocalFile: ReadLocalFile, listLocalFiles: ListLocalFiles) {
@@ -250,7 +271,7 @@ export class LocalGitRepository {
     let treeOid = await this.treeOidForRef(ref || 'HEAD');
     for (let index = 0; index < parts.length; index += 1) {
       const entry = (await this.readTreeEntries(treeOid)).find((candidate) => candidate.path === parts[index]);
-      if (!entry) throw new Error(`本地 Git 文件不存在：${normalize(path)}`);
+      if (!entry) throw missingGitPath(normalize(path));
       if (index === parts.length - 1) {
         const { type, object } = await this.readObject(entry.oid);
         if (type !== 'blob') throw new Error(`本地 Git 路径不是文件：${normalize(path)}`);
@@ -259,11 +280,10 @@ export class LocalGitRepository {
       if (entry.mode !== '40000') throw new Error(`本地 Git 路径不是目录：${parts.slice(0, index + 1).join('/')}`);
       treeOid = entry.oid;
     }
-    throw new Error(`本地 Git 文件不存在：${normalize(path)}`);
+    throw missingGitPath(normalize(path));
   }
 
   async log(path: string, ref?: string, limit = 20) {
-    const git = await getBrowserGit();
     const resolvedRef = await this.resolve(ref || 'HEAD');
     const normalizedPath = normalize(path);
     const key = `${resolvedRef}\0${normalizedPath}\0${limit}`;
@@ -273,7 +293,7 @@ export class LocalGitRepository {
       this.historyCache.set(key, cached);
       return cached;
     }
-    const result = git.log({ ...this.options(), ref: resolvedRef, filepath: normalizedPath, depth: limit });
+    const result = this.readPathHistory(resolvedRef, normalizedPath, limit);
     this.historyCache.set(key, result);
     if (this.historyCache.size > 64) this.historyCache.delete(this.historyCache.keys().next().value!);
     try {
@@ -284,12 +304,126 @@ export class LocalGitRepository {
     }
   }
 
-  async compare(path: string, from: string, to: string): Promise<{ patch: string; message?: string }> {
-    let before = '';
-    let after = '';
-    try { before = decode(await this.readFile(path, from)); } catch { /* 文件可能在 from 版本不存在。 */ }
-    try { after = decode(await this.readFile(path, to)); } catch { /* 文件可能在 to 版本不存在。 */ }
-    const patch = createPatch(normalize(path), before, after);
-    return { patch, message: patch ? undefined : '这两个版本之间没有可显示的文件差异。' };
+  private async parseCommit(oid: string): Promise<ParsedCommit> {
+    const { type, object } = await this.readObject(oid);
+    if (type !== 'commit') throw new Error(`本地 Git 对象不是 Commit：${oid}`);
+    const source = decode(object);
+    const [headers, ...messageParts] = source.split(/\r?\n\r?\n/);
+    const tree = headers.match(/^tree ([0-9a-f]{40})$/m)?.[1];
+    if (!tree) throw new Error(`无法解析本地 Git Commit 的 tree：${oid}`);
+    const parents = [...headers.matchAll(/^parent ([0-9a-f]{40})$/gm)].map((match) => match[1]);
+    const authorLine = headers.match(/^author (.+) <[^>]*> (\d+) [+-]\d{4}$/m);
+    const committerLine = headers.match(/^committer .+ <[^>]*> (\d+) [+-]\d{4}$/m);
+    return {
+      oid,
+      tree,
+      parents,
+      message: messageParts.join('\n\n').split('\n')[0] || '',
+      author: authorLine?.[1] || 'Unknown',
+      timestamp: Number(committerLine?.[1] || authorLine?.[2] || 0),
+      authorTimestamp: Number(authorLine?.[2] || 0),
+    };
+  }
+
+  private async blobOidAtPath(treeOid: string, path: string): Promise<string | undefined> {
+    let currentTree = treeOid;
+    const parts = path.split('/').filter(Boolean);
+    for (let index = 0; index < parts.length; index += 1) {
+      const entry = (await this.readTreeEntries(currentTree)).find((candidate) => candidate.path === parts[index]);
+      if (!entry) return undefined;
+      if (index === parts.length - 1) return entry.mode === '40000' ? undefined : entry.oid;
+      if (entry.mode !== '40000') return undefined;
+      currentTree = entry.oid;
+    }
+    return undefined;
+  }
+
+  private async readPathHistory(ref: string, path: string, limit: number): Promise<LocalHistoryResult> {
+    // `git.log({ filepath, depth })` counts matching file changes, not commits
+    // inspected. Sparse files can therefore force a walk through the full repo.
+    // Bound inspected commits so a single history view stays responsive, and
+    // tell the UI when the bound prevented us from finding the requested depth.
+    const scanBudget = 1500;
+    let commitOid = ref;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const target = await this.readObject(commitOid);
+      if (target.type === 'commit') break;
+      if (target.type !== 'tag') throw new Error(`本地 Git 引用未指向 Commit：${ref}`);
+      const taggedObject = decode(target.object).match(/^object ([0-9a-f]{40})$/m)?.[1];
+      if (!taggedObject) throw new Error(`无法解析本地 Git Tag 对象：${commitOid}`);
+      commitOid = taggedObject;
+      if (depth === 7) throw new Error(`本地 Git Tag 引用层级过深：${ref}`);
+    }
+    const first = await this.parseCommit(commitOid);
+    const pending = [first];
+    const parsed = new Map([[first.oid, first]]);
+    const visited = new Set<string>();
+    const shallowBytes = await this.readLocalFile('.git/shallow');
+    const shallowCommits = new Set(shallowBytes ? decode(shallowBytes).split(/\r?\n/).filter(Boolean) : []);
+    const blobCache = new Map<string, Promise<string | undefined>>();
+    const blobAt = (tree: string) => {
+      let value = blobCache.get(tree);
+      if (!value) { value = this.blobOidAtPath(tree, path); blobCache.set(tree, value); }
+      return value;
+    };
+    const commits: LocalHistoryResult['commits'] = [];
+    let lastFileOid: string | undefined;
+    let lastCommit: ParsedCommit | undefined;
+    let isOk = false;
+    let scanned = 0;
+    while (pending.length && scanned < scanBudget && commits.length < limit) {
+      pending.sort((left, right) => right.timestamp - left.timestamp);
+      const current = pending.shift()!;
+      if (visited.has(current.oid)) continue;
+      visited.add(current.oid);
+      scanned += 1;
+      const currentBlob = await blobAt(current.tree);
+      if (currentBlob !== undefined) {
+        if (lastCommit && lastFileOid !== currentBlob) {
+          commits.push({ oid: lastCommit.oid, commit: { message: lastCommit.message, author: { name: lastCommit.author, timestamp: lastCommit.authorTimestamp } } });
+        }
+        lastFileOid = currentBlob;
+        lastCommit = current;
+        isOk = true;
+      } else {
+        if (isOk && lastFileOid && lastCommit) {
+          commits.push({ oid: lastCommit.oid, commit: { message: lastCommit.message, author: { name: lastCommit.author, timestamp: lastCommit.authorTimestamp } } });
+          isOk = false;
+          break;
+        }
+        lastCommit = current;
+        isOk = false;
+      }
+      if (!shallowCommits.has(current.oid)) {
+        const parents = await Promise.all(current.parents.map(async (oid) => {
+          let parent = parsed.get(oid);
+          if (!parent) { parent = await this.parseCommit(oid); parsed.set(oid, parent); }
+          return parent;
+        }));
+        for (const parent of parents) if (!visited.has(parent.oid)) pending.push(parent);
+      }
+    }
+    if (isOk && lastCommit && commits.length < limit) commits.push({ oid: lastCommit.oid, commit: { message: lastCommit.message, author: { name: lastCommit.author, timestamp: lastCommit.authorTimestamp } } });
+    return { commits, incomplete: pending.length > 0 };
+  }
+
+  async compare(path: string, from: string, to: string): Promise<{ patch: string; message?: string; before: string | null; after: string | null; status: 'changed' | 'unchanged' | 'added' | 'removed' }> {
+    const readVersion = async (ref: string): Promise<string | null> => {
+      try { return decode(await this.readFile(path, ref)); }
+      catch (reason) {
+        if (reason && typeof reason === 'object' && 'code' in reason && reason.code === 'EMISSINGGITPATH') return null;
+        throw reason;
+      }
+    };
+    const [before, after] = await Promise.all([readVersion(from), readVersion(to)]);
+    if (before === null && after === null) throw new Error(`文件“${normalize(path)}”在两个版本中都不存在，无法比较。`);
+    const patch = createPatch(normalize(path), before || '', after || '');
+    return {
+      patch,
+      before,
+      after,
+      status: before === null ? 'added' : after === null ? 'removed' : before === after ? 'unchanged' : 'changed',
+      message: patch ? undefined : before === after ? '两个版本的文件内容完全相同。' : '文件存在状态发生变化，但没有可显示的文本行差异。',
+    };
   }
 }

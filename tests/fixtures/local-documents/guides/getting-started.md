@@ -1,5 +1,11 @@
 ---
 title: 本地文档开始使用
+updates:
+  - version: 1.0.0
+    date: 2026-12-14
+    summary: 初始文档阅读体验
+    changes:
+      - 支持 YAML 头部更新履历
 ---
 
 # Getting Started Locally

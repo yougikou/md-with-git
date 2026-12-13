@@ -7,7 +7,8 @@ const repositoryUrl = 'https://api.github.com/repos/acme/docs';
 const branchesUrl = `${repositoryUrl}/branches?per_page=100`;
 const branchesPageTwoUrl = `${branchesUrl}&page=2`;
 const tagsUrl = `${repositoryUrl}/tags?per_page=100`;
-const treeUrl = `${repositoryUrl}/git/trees/main?recursive=1`;
+const scopedContentsUrl = `${repositoryUrl}/contents/docs?ref=main`;
+const scopedTreeUrl = `${repositoryUrl}/git/trees/docs-tree?recursive=1`;
 const vite = await createServer({ root: repositoryRoot, appType: 'custom', logLevel: 'error', server: { middlewareMode: true } });
 
 try {
@@ -21,7 +22,8 @@ try {
     if (url === branchesUrl) return new Response(JSON.stringify([{ name: 'main', commit: { sha: 'main-sha' } }]), { headers: { Link: `<${branchesPageTwoUrl}>; rel="next"` } });
     if (url === branchesPageTwoUrl) return Response.json([{ name: 'feature', commit: { sha: 'feature-sha' } }]);
     if (url === tagsUrl) return Response.json([{ name: 'v1.0.0', commit: { sha: 'tag-sha' } }]);
-    if (url === treeUrl) return Response.json({ tree: [{ path: 'docs/README.md', type: 'blob', sha: 'file-sha', size: 20 }] });
+    if (url === scopedContentsUrl) return Response.json({ type: 'dir', path: 'docs', sha: 'docs-tree' });
+    if (url === scopedTreeUrl) return Response.json({ tree: [{ path: 'README.md', type: 'blob', sha: 'file-sha', size: 20 }] });
     throw new Error(`Unexpected request: ${url}`);
   };
 
@@ -38,7 +40,7 @@ try {
     globalThis.fetch = originalFetch;
   }
 
-  assert.deepEqual(requests.sort(), [repositoryUrl, branchesUrl, branchesPageTwoUrl, tagsUrl, treeUrl].sort());
+  assert.deepEqual(requests.sort(), [repositoryUrl, branchesUrl, branchesPageTwoUrl, tagsUrl, scopedContentsUrl, scopedTreeUrl].sort());
   process.stdout.write('GitHub provider metadata cache regression passed.\n');
 } finally {
   await vite.close();

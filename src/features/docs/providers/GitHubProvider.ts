@@ -1,8 +1,9 @@
 import type {
-  AssetQuery, Commit, CompareQuery, DiffResult, FileQuery, HistoryQuery, RepositoryEntry, RepositoryProvider, RepositoryRef, TreeQuery,
+  AssetQuery, Commit, CompareQuery, DiffResult, FileQuery, HistoryQuery, HistoryResult, RepositoryEntry, RepositoryProvider, RepositoryRef, TreeQuery,
 } from '../types';
 import { getAccessToken } from '../accessTokens';
 import { createAssetUrl } from '../assetUrls';
+import { readRepositoryMetadataCache, writeRepositoryMetadataCache } from '../cache';
 
 interface GitHubContent {
   type: string;
@@ -136,18 +137,41 @@ export class GitHubProvider implements RepositoryProvider {
     const cacheKey = `${input.owner}:${input.repository}:${defaultBranch}:${rootPath || ''}`;
     const cached = this.readMetadataCache(this.treeCache, cacheKey);
     if (cached) return cached;
-    const data = await this.request<{ tree: Array<{ path: string; type: string; sha?: string; size?: number }>; truncated?: boolean }>(`${this.repo(input)}/git/trees/${encodeURIComponent(defaultBranch)}?recursive=1`);
+    const persistentKey = !getAccessToken('github') ? `github:tree:${cacheKey}` : undefined;
+    if (persistentKey) {
+      const persisted = await readRepositoryMetadataCache<RepositoryEntry[]>(persistentKey);
+      if (persisted) return this.writeMetadataCache(this.treeCache, cacheKey, persisted, maxTreeCacheEntries);
+    }
+    let treeUrl = `${this.repo(input)}/git/trees/${encodeURIComponent(defaultBranch)}?recursive=1`;
+    let pathPrefix = '';
+    if (rootPath) {
+      const root = await this.request<{ type: string; path: string; sha?: string; size?: number }>(`${this.repo(input)}/contents/${rootPath.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(defaultBranch)}`);
+      if (root.type === 'file') {
+        const result = this.writeMetadataCache(this.treeCache, cacheKey, [{ path: root.path, type: 'file', sha: root.sha, size: root.size }], maxTreeCacheEntries);
+        if (persistentKey) void writeRepositoryMetadataCache(persistentKey, result);
+        return result;
+      }
+      if (root.type !== 'dir' || !root.sha) throw new Error(`GitHub 目录无法读取：${rootPath}`);
+      treeUrl = `${this.repo(input)}/git/trees/${root.sha}?recursive=1`;
+      pathPrefix = `${root.path}/`;
+    }
+    const data = await this.request<{ tree: Array<{ path: string; type: string; sha?: string; size?: number }>; truncated?: boolean }>(treeUrl);
     if (data.truncated) console.warn('GitHub tree is truncated; very large repositories may not show every file.');
-    const tree = data.tree
-      .filter((entry) => !rootPath || entry.path === rootPath || entry.path.startsWith(`${rootPath}/`))
-      .map((entry) => ({ path: entry.path, type: entry.type === 'tree' ? 'directory' as const : 'file' as const, sha: entry.sha, size: entry.size }));
-    return this.writeMetadataCache(this.treeCache, cacheKey, tree, maxTreeCacheEntries);
+    const tree = data.tree.map((entry) => ({ path: `${pathPrefix}${entry.path}`, type: entry.type === 'tree' ? 'directory' as const : 'file' as const, sha: entry.sha, size: entry.size }));
+    const result = this.writeMetadataCache(this.treeCache, cacheKey, tree, maxTreeCacheEntries);
+    if (persistentKey) void writeRepositoryMetadataCache(persistentKey, result);
+    return result;
   }
 
   async getRefs(input: TreeQuery): Promise<RepositoryRef[]> {
     const cacheKey = `${input.owner}:${input.repository}`;
     const cached = this.readMetadataCache(this.refsCache, cacheKey);
     if (cached) return cached;
+    const persistentKey = !getAccessToken('github') ? `github:refs:${cacheKey}` : undefined;
+    if (persistentKey) {
+      const persisted = await readRepositoryMetadataCache<RepositoryRef[]>(persistentKey);
+      if (persisted) return this.writeMetadataCache(this.refsCache, cacheKey, persisted, maxRefCacheEntries);
+    }
     const [repository, branches, tags] = await Promise.all([
       this.request<{ default_branch?: string }>(this.repo(input)),
       this.paged<GitHubRef>(`${this.repo(input)}/branches?per_page=100`),
@@ -157,7 +181,9 @@ export class GitHubProvider implements RepositoryProvider {
       ...branches.map((ref) => ({ name: ref.name, type: 'branch' as const, sha: ref.commit?.sha, isDefault: ref.name === repository.default_branch })),
       ...tags.map((ref) => ({ name: ref.name, type: 'tag' as const, sha: ref.commit?.sha })),
     ];
-    return this.writeMetadataCache(this.refsCache, cacheKey, refs, maxRefCacheEntries);
+    const result = this.writeMetadataCache(this.refsCache, cacheKey, refs, maxRefCacheEntries);
+    if (persistentKey) void writeRepositoryMetadataCache(persistentKey, result);
+    return result;
   }
 
   async getFile(input: FileQuery): Promise<string> {
@@ -185,16 +211,46 @@ export class GitHubProvider implements RepositoryProvider {
     return createAssetUrl(await response.blob());
   }
 
-  async getFileHistory(input: HistoryQuery): Promise<Commit[]> {
-    const query = new URLSearchParams({ path: input.path, per_page: String(input.limit || 20) });
+  async getFileHistory(input: HistoryQuery): Promise<HistoryResult> {
+    const limit = input.limit || 20;
+    const query = new URLSearchParams({ path: input.path, per_page: String(limit + 1) });
     if (input.ref) query.set('sha', input.ref);
     const data = await this.request<GitHubCommit[]>(`${this.repo(input)}/commits?${query}`);
-    return data.map((commit) => ({ sha: commit.sha, message: commit.commit.message.split('\n')[0], author: commit.commit.author?.name || 'Unknown', date: commit.commit.author?.date || '', url: commit.html_url }));
+    return Object.assign(data.slice(0, limit).map((commit) => ({ sha: commit.sha, message: commit.commit.message.split('\n')[0], author: commit.commit.author?.name || 'Unknown', date: commit.commit.author?.date || '', url: commit.html_url })), { incomplete: data.length > limit });
   }
 
   async compare(input: CompareQuery): Promise<DiffResult> {
     const data = await this.request<{ files?: Array<{ filename: string; patch?: string }> }>(`${this.repo(input)}/compare/${encodeURIComponent(input.from)}...${encodeURIComponent(input.to)}`);
     const file = data.files?.find((item) => item.filename === input.path);
-    return { from: input.from, to: input.to, path: input.path, patch: file?.patch || '', message: file ? '该文件在此版本比较中没有可显示的文本差异。' : '该文件没有出现在这两个版本的比较结果中，可能是新增、删除或路径不匹配。' };
+    const readVersion = async (ref: string): Promise<string | null> => {
+      try { return await this.getFile({ ...input, ref }); }
+      catch (reason) {
+        // The compare endpoint succeeded, so refs are valid; a 404 from the
+        // contents endpoint now means this path is absent at that revision.
+        if (reason instanceof Error && reason.message.startsWith('仓库、版本或文件不存在；')) return null;
+        throw reason;
+      }
+    };
+    const [before, after] = await Promise.all([readVersion(input.from), readVersion(input.to)]);
+    if (before === null && after === null) throw new Error(`文件“${input.path}”在两个版本中都不存在，无法比较。`);
+    const same = before !== null && after !== null && before === after;
+    const patch = file?.patch || (before !== null && after !== null ? '' : createTextPatch(input.path, before || '', after || ''));
+    return {
+      from: input.from,
+      to: input.to,
+      path: input.path,
+      patch,
+      before,
+      after,
+      status: before === null ? 'added' : after === null ? 'removed' : same ? 'unchanged' : 'changed',
+      message: same ? '两个版本的文件内容完全相同。' : patch ? undefined : '文件内容不同，但 GitHub 未返回可显示的文本 Diff。',
+    };
   }
+}
+
+function createTextPatch(path: string, before: string, after: string): string {
+  const oldLines = before ? before.replace(/\r\n/g, '\n').split('\n') : [];
+  const newLines = after ? after.replace(/\r\n/g, '\n').split('\n') : [];
+  if (!oldLines.length && !newLines.length) return '';
+  return [`--- a/${path}`, `+++ b/${path}`, `@@ -1,${oldLines.length} +1,${newLines.length} @@`, ...oldLines.map((line) => `-${line}`), ...newLines.map((line) => `+${line}`)].join('\n');
 }

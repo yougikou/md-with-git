@@ -13,7 +13,7 @@ import { loadLocalFolderSettings, loadLocalGitSettings, loadOnlineRepositorySett
 import { loadWorkspaceSources, moveWorkspaceSource, removeWorkspaceSource, saveWorkspaceSource, updateWorkspaceSource, workspaceSourceHref } from './features/docs/workspaceSources';
 import type { WorkspaceSource } from './features/docs/workspaceSources';
 import { activateRepositoryAccessToken, getRepositoryAccessToken, setRepositoryAccessToken } from './features/docs/accessTokens';
-import { ChangeHistoryRenderer } from '../examples/standalone-host/src/docs-renderers';
+import { ChangeHistoryRenderer } from './features/docs/renderers/ChangeHistoryRenderer';
 import { I18nProvider, LanguageSwitcher, useI18n } from './i18n';
 import { PwaControls } from './pwa';
 import './styles.css';

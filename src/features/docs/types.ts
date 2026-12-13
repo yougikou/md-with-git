@@ -15,6 +15,11 @@ export interface HistoryQuery extends FileQuery {
   limit?: number;
 }
 
+export interface HistoryResult extends Array<Commit> {
+  /** True when the provider knows that older history exists or hit its scan cap. */
+  incomplete?: boolean;
+}
+
 export interface CompareQuery extends TreeQuery {
   from: string;
   to: string;
@@ -42,6 +47,9 @@ export interface DiffResult {
   path: string;
   patch: string;
   message?: string;
+  before?: string | null;
+  after?: string | null;
+  status?: 'changed' | 'unchanged' | 'added' | 'removed';
 }
 
 export interface RepositoryRef {
@@ -57,7 +65,7 @@ export interface RepositoryProvider {
   getFile(input: FileQuery): Promise<string>;
   getAssetUrl(input: AssetQuery): string | Promise<string>;
   getRefs(input: TreeQuery): Promise<RepositoryRef[]>;
-  getFileHistory(input: HistoryQuery): Promise<Commit[]>;
+  getFileHistory(input: HistoryQuery): Promise<HistoryResult>;
   compare(input: CompareQuery): Promise<DiffResult>;
 }
 
@@ -79,10 +87,10 @@ export interface SectionNode {
 export type TreeNode = DocumentNode | SectionNode;
 
 export interface DocumentFrontmatter {
-  title?: string;
-  hidden?: boolean;
-  order?: number;
-  [key: string]: string | number | boolean | undefined;
+  title?: unknown;
+  hidden?: unknown;
+  order?: unknown;
+  [key: string]: unknown;
 }
 
 export interface ParsedMarkdown {

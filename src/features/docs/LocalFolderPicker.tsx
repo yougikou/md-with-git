@@ -69,9 +69,19 @@ export async function readDirectoryLevel(handle: FileSystemDirectoryHandle, pref
 }
 
 export async function collectDirectoryFiles(handle: FileSystemDirectoryHandle, prefix = ''): Promise<LocalFolderHandle[]> {
-  const level = await readDirectoryLevel(handle, prefix);
-  const nested = await Promise.all(level.directories.map((entry) => collectDirectoryFiles(entry.directory, `${entry.path}/`)));
-  return [...level.files, ...nested.flat()];
+  const files: LocalFolderHandle[] = [];
+  const pending: Array<{ directory: FileSystemDirectoryHandle; prefix: string }> = [{ directory: handle, prefix }];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < pending.length) {
+      const current = pending[cursor++];
+      const level = await readDirectoryLevel(current.directory, current.prefix);
+      files.push(...level.files);
+      pending.push(...level.directories.map((entry) => ({ directory: entry.directory, prefix: `${entry.path}/` })));
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+  return files;
 }
 
 export function LocalFolderPicker({ onSelect, compact = false, label, compactLabel }: { onSelect: (files: LocalFolderSelection[], selectedPath?: string, details?: { rootDirectory?: FileSystemDirectoryHandle; directories?: LocalDirectoryHandle[] }) => void; compact?: boolean; label?: string; compactLabel?: string }) {
