@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { ResizableMarkdownTable } from './ResizableMarkdownTable';
+import { ResizableMarkdownTable, ResizableMarkdownTableHeaderCell } from './ResizableMarkdownTable';
 import type { Locale } from '../../i18n';
 
 export interface DocumentUpdate {
@@ -46,7 +46,7 @@ function displayValue(value: string | number | boolean | Array<string | number |
 
 function ChangeTable({ updates, tableKey, locale }: { updates: DocumentUpdate[]; tableKey: string; locale: Locale }) {
   const labels = locale === 'ja-JP' ? ['バージョン', '日付', '変更内容'] : locale === 'en-US' ? ['Version', 'Date', 'Changes'] : ['版本', '日期', '变更'];
-  return <ResizableMarkdownTable className="frontmatter-updates-table" tableKey={tableKey}><thead><tr>{labels.map((label) => <th key={label}>{label}</th>)}</tr></thead><tbody>{updates.map((update) => <tr key={`${update.version}-${update.date}`}><td className="frontmatter-update-version">{update.version}{update.breaking && <span className="frontmatter-update-breaking">BREAKING</span>}</td><td>{update.date}</td><td><strong>{update.summary}</strong>{update.changes.length > 0 && <ul>{update.changes.map((change, index) => <li key={`${change}-${index}`}>{change}</li>)}</ul>}</td></tr>)}</tbody></ResizableMarkdownTable>;
+  return <ResizableMarkdownTable className="frontmatter-updates-table" tableKey={tableKey}><thead><tr>{labels.map((label) => <ResizableMarkdownTableHeaderCell key={label}>{label}</ResizableMarkdownTableHeaderCell>)}</tr></thead><tbody>{updates.map((update) => <tr key={`${update.version}-${update.date}`}><td className="frontmatter-update-version">{update.version}{update.breaking && <span className="frontmatter-update-breaking">BREAKING</span>}</td><td>{update.date}</td><td><strong>{update.summary}</strong>{update.changes.length > 0 && <ul>{update.changes.map((change, index) => <li key={`${change}-${index}`}>{change}</li>)}</ul>}</td></tr>)}</tbody></ResizableMarkdownTable>;
 }
 
 export function MetadataPanel({ frontmatter, documentPath, locale = 'zh-CN' }: { frontmatter: unknown; documentPath: string; locale?: Locale }) {

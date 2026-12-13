@@ -128,12 +128,13 @@ test('第一阶段的目录、目录折叠、表格与 Mermaid 交互可访问',
   await page.getByRole('button', { name: '展开文档目录' }).click();
   await expect(sidebar).not.toHaveClass(/collapsed/);
 
-  const firstResizeHandle = page.getByRole('button', { name: '调整第 1 列宽度' });
+  const firstResizeHandle = page.getByRole('button', { name: '调整第 1 列宽度' }).first();
   await expect(firstResizeHandle).toBeVisible();
   const header = page.locator('.markdown-resizable-table th').first();
   const originalWidth = await header.evaluate((element) => element.getBoundingClientRect().width);
   await firstResizeHandle.press('ArrowRight');
-  await expect.poll(() => header.evaluate((element) => element.getBoundingClientRect().width)).toBeGreaterThan(originalWidth);
+  const resizedHeader = firstResizeHandle.locator('xpath=ancestor::th[1]');
+  await expect.poll(() => resizedHeader.evaluate((element) => element.getBoundingClientRect().width)).toBeGreaterThan(originalWidth);
   await firstResizeHandle.press('Enter');
 
   const expandDiagram = page.getByRole('button', { name: '放大 Mermaid 图表' });

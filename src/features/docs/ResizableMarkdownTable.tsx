@@ -126,3 +126,4 @@ export function ResizableMarkdownTable({ node: _node, children, className, style
 }
 
 export const resizableMarkdownTableComponents = { th: ResizableHeaderCell };
+export { ResizableHeaderCell as ResizableMarkdownTableHeaderCell };
