@@ -3,7 +3,8 @@ import type {
 } from '../types';
 import type { LocalFolderSelection } from '../LocalFolderPicker';
 import { loadLocalFolderHandles, saveLocalFolderHandles } from '../localPersistence';
-import { LocalGitRepository } from './LocalGitRepository';
+import type { LocalGitRepository } from './LocalGitRepository';
+import { LocalGitRepositoryWorker } from './LocalGitRepositoryWorker';
 import { createAssetUrl } from '../assetUrls';
 
 interface LocalFileRecord {
@@ -42,8 +43,8 @@ export class LocalFolderProvider implements RepositoryProvider {
   private readonly mode: LocalFolderMode;
   private readonly files = new Map<string, LocalFileRecord>();
   private ready: Promise<void> = Promise.resolve();
-  private gitRepository?: LocalGitRepository;
-  private gitDetection?: Promise<LocalGitRepository | undefined>;
+  private gitRepository?: LocalGitRepository | LocalGitRepositoryWorker;
+  private gitDetection?: Promise<LocalGitRepository | LocalGitRepositoryWorker | undefined>;
 
   constructor(files: Iterable<LocalFolderSelection>, mode: LocalFolderMode = 'folder') {
     this.mode = mode;
@@ -51,6 +52,7 @@ export class LocalFolderProvider implements RepositoryProvider {
   }
 
   replaceSelections(files: Iterable<LocalFolderSelection>) {
+    if (this.gitRepository instanceof LocalGitRepositoryWorker) this.gitRepository.terminate();
     this.files.clear();
     this.gitRepository = undefined;
     this.gitDetection = undefined;
@@ -115,26 +117,50 @@ export class LocalFolderProvider implements RepositoryProvider {
     return new Uint8Array(await fileObject.arrayBuffer());
   }
 
-  private async getGitRepository(): Promise<LocalGitRepository | undefined> {
+  private async getGitRepository(): Promise<LocalGitRepository | LocalGitRepositoryWorker | undefined> {
     await this.ready;
     if (this.mode !== 'git') return undefined;
     if (this.gitRepository) return this.gitRepository;
     if (!this.gitDetection) {
       this.gitDetection = (async () => {
-        const candidate = new LocalGitRepository((path) => this.readBytes(path), () => this.files.keys());
+        await this.ensureReadPermission();
+        if (typeof Worker !== 'undefined') {
+          let workerRepository: LocalGitRepositoryWorker | undefined;
+          try {
+            // Git reads object, ref, and pack files from .git; repository content is stored in Git trees.
+            const files = [...this.files.entries()].filter(([path]) => path.startsWith('.git/')).map(([path, record]) => ({ path, file: record.file, handle: record.handle }));
+            workerRepository = new LocalGitRepositoryWorker(files);
+            if (await workerRepository.isRepository()) {
+              this.gitRepository = workerRepository;
+              return workerRepository;
+            }
+            workerRepository.terminate();
+            if (!this.files.has('.git/HEAD')) return undefined;
+          } catch (reason) {
+            workerRepository?.terminate();
+            if (reason instanceof LocalFolderPermissionError || isPermissionDenied(reason)) throw new LocalFolderPermissionError();
+            // If Worker creation or handle cloning is unavailable, keep the existing main-thread path.
+          }
+        }
+        const { LocalGitRepository: MainThreadLocalGitRepository } = await import('./LocalGitRepository');
+        const candidate = new MainThreadLocalGitRepository((path) => this.readBytes(path), () => this.files.keys());
         try {
           if (await candidate.isRepository()) {
             this.gitRepository = candidate;
             return candidate;
           }
         } catch (reason) {
-          if (reason instanceof LocalFolderPermissionError) throw reason;
+          if (reason instanceof LocalFolderPermissionError || isPermissionDenied(reason)) throw new LocalFolderPermissionError();
           // Git 专用模式检测失败，交由调用方显示配置错误。
         }
         return undefined;
       })();
     }
-    return this.gitDetection;
+    const detection = this.gitDetection;
+    return detection.catch((reason) => {
+      if (this.gitDetection === detection) this.gitDetection = undefined;
+      throw reason;
+    });
   }
 
   setReady(ready: Promise<void>) {
@@ -155,6 +181,7 @@ export class LocalFolderProvider implements RepositoryProvider {
         const paths = await gitRepository.listFiles(input.ref, root);
         return paths.map((path) => ({ path, type: 'file' as const }));
       } catch (reason) {
+        if (reason instanceof LocalFolderPermissionError || isPermissionDenied(reason)) throw new LocalFolderPermissionError();
         throw new Error(`无法读取本地 Git 文档树：${errorMessage(reason)}`);
       }
     }
@@ -169,6 +196,7 @@ export class LocalFolderProvider implements RepositoryProvider {
     try {
       return await gitRepository.getRefs();
     } catch (reason) {
+      if (reason instanceof LocalFolderPermissionError || isPermissionDenied(reason)) throw new LocalFolderPermissionError();
       throw new Error(`无法读取本地 Git 版本信息：${errorMessage(reason)}`);
     }
   }
@@ -180,6 +208,7 @@ export class LocalFolderProvider implements RepositoryProvider {
       try {
         return new TextDecoder().decode(await gitRepository.readFile(input.path, input.ref));
       } catch (reason) {
+        if (reason instanceof LocalFolderPermissionError || isPermissionDenied(reason)) throw new LocalFolderPermissionError();
         throw new Error(`无法读取本地 Git 文档“${input.path}”：${errorMessage(reason)}`);
       }
     }
@@ -218,15 +247,25 @@ export class LocalFolderProvider implements RepositoryProvider {
   async getFileHistory(input: HistoryQuery): Promise<HistoryResult> {
     const gitRepository = await this.getGitRepository();
     if (!gitRepository) return Object.assign([] as Commit[], { incomplete: false });
-    const result = await gitRepository.log(input.path, input.ref, input.limit || 20);
-    return Object.assign(result.commits.map((entry) => ({ sha: entry.oid, message: entry.commit.message, author: entry.commit.author.name || 'Unknown', date: new Date(entry.commit.author.timestamp * 1000).toISOString() })), { incomplete: result.incomplete });
+    try {
+      const result = await gitRepository.log(input.path, input.ref, input.limit || 20);
+      return Object.assign(result.commits.map((entry) => ({ sha: entry.oid, message: entry.commit.message, author: entry.commit.author.name || 'Unknown', date: new Date(entry.commit.author.timestamp * 1000).toISOString() })), { incomplete: result.incomplete });
+    } catch (reason) {
+      if (reason instanceof LocalFolderPermissionError || isPermissionDenied(reason)) throw new LocalFolderPermissionError();
+      throw reason;
+    }
   }
 
   async compare(input: CompareQuery): Promise<DiffResult> {
     const gitRepository = await this.getGitRepository();
     if (gitRepository) {
-      const result = await gitRepository.compare(input.path, input.from, input.to);
-      return { from: input.from, to: input.to, path: input.path, ...result };
+      try {
+        const result = await gitRepository.compare(input.path, input.from, input.to);
+        return { from: input.from, to: input.to, path: input.path, ...result };
+      } catch (reason) {
+        if (reason instanceof LocalFolderPermissionError || isPermissionDenied(reason)) throw new LocalFolderPermissionError();
+        throw reason;
+      }
     }
     return { from: input.from, to: input.to, path: input.path, patch: '', message: '本地文件夹没有 Git 版本历史。' };
   }

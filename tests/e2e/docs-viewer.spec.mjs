@@ -49,6 +49,44 @@ test.beforeEach(async ({ page }) => {
   }, directoryFiles);
 });
 
+test('本地 Git Worker 可用 File 对象读取 Git 对象、文档与历史', async ({ page }) => {
+  const pageErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  await page.goto('/');
+  const result = await page.evaluate(async (records) => {
+    const files = records.map(({ path, bytes: encoded }) => {
+      const binary = atob(encoded);
+      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+      return { path, file: new File([bytes], path.split('/').at(-1) || path) };
+    });
+    const moduleUrl = new URL('/src/features/docs/providers/LocalGitRepositoryWorker.ts', location.origin).href;
+    const { LocalGitRepositoryWorker } = await import(moduleUrl);
+    const repository = new LocalGitRepositoryWorker(files);
+    try {
+      const isRepository = await repository.isRepository();
+      const refs = await repository.getRefs();
+      const paths = await repository.listFiles(undefined, 'docs');
+      const documentPath = 'docs/guides/getting-started.md';
+      const content = new TextDecoder().decode(await repository.readFile(documentPath));
+      const history = await repository.log(documentPath, undefined, 10);
+      const comparison = history.commits.length > 1
+        ? await repository.compare(documentPath, history.commits[1].oid, history.commits[0].oid)
+        : null;
+      return { isRepository, refs: refs.length, paths, content, history: history.commits.length, patch: comparison?.patch || '' };
+    } finally {
+      repository.terminate();
+    }
+  }, directoryFiles.filter(({ path }) => path.startsWith('.git/')));
+
+  expect(result.isRepository).toBe(true);
+  expect(result.refs).toBeGreaterThan(0);
+  expect(result.paths).toContain('docs/guides/getting-started.md');
+  expect(result.content).toContain('Git history check');
+  expect(result.history).toBe(2);
+  expect(result.patch).toContain('+## Git history check');
+  expect(pageErrors).toEqual([]);
+});
+
 test('本地 Git 文档空间支持搜索、移动目录、History 与 Diff', async ({ page }) => {
   await page.goto('/?mode=local-git');
   await page.getByRole('button', { name: '选择包含 .git 的项目文件夹' }).click();

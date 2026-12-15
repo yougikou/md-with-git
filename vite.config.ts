@@ -5,6 +5,7 @@ export default defineConfig(({ command }) => ({
   // GitHub Pages project sites are served below the repository name.
   base: command === 'build' ? '/md-with-git/' : '/',
   plugins: [react()],
+  worker: { format: 'es' },
   define: {
     __PWA_BUILD_ID__: JSON.stringify(Date.now().toString(36)),
   },

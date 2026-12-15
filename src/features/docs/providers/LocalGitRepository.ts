@@ -11,7 +11,7 @@ interface ParsedCommit {
   authorTimestamp: number;
 }
 
-interface LocalHistoryResult {
+export interface LocalHistoryResult {
   commits: Array<{ oid: string; commit: { message: string; author: { name: string; timestamp: number } } }>;
   incomplete: boolean;
 }
@@ -87,6 +87,7 @@ export class LocalGitRepository {
   private readonly files = new Set<string>();
   private readonly directoryEntries = new Map<string, Set<string>>();
   private readonly historyCache = new Map<string, Promise<LocalHistoryResult>>();
+  private readonly treeEntriesCache = new Map<string, Promise<GitTreeEntry[]>>();
   private lastReadFailure?: string;
 
   constructor(private readonly readLocalFile: ReadLocalFile, listLocalFiles: ListLocalFiles) {
@@ -198,21 +199,33 @@ export class LocalGitRepository {
     throw new Error(`本地 Git Tag 引用层级过深：${ref}`);
   }
 
-  private async readTreeEntries(oid: string): Promise<GitTreeEntry[]> {
-    const { type, object } = await this.readObject(oid);
-    if (type !== 'tree') throw new Error(`本地 Git 对象不是 Tree：${oid}`);
-    const entries: GitTreeEntry[] = [];
-    let offset = 0;
-    while (offset < object.length) {
-      const modeEnd = object.indexOf(0x20, offset);
-      const pathEnd = object.indexOf(0, modeEnd + 1);
-      const oidStart = pathEnd + 1;
-      const oidEnd = oidStart + 20;
-      if (modeEnd < 0 || pathEnd < 0 || oidEnd > object.length) throw new Error(`无法解析本地 Git Tree：${oid}`);
-      entries.push({ mode: decode(object.slice(offset, modeEnd)), path: decode(object.slice(modeEnd + 1, pathEnd)), oid: oidFromBytes(object.slice(oidStart, oidEnd)) });
-      offset = oidEnd;
+  private readTreeEntries(oid: string): Promise<GitTreeEntry[]> {
+    const cached = this.treeEntriesCache.get(oid);
+    if (cached) {
+      this.treeEntriesCache.delete(oid);
+      this.treeEntriesCache.set(oid, cached);
+      return cached;
     }
-    return entries;
+    const pending = (async () => {
+      const { type, object } = await this.readObject(oid);
+      if (type !== 'tree') throw new Error(`本地 Git 对象不是 Tree：${oid}`);
+      const entries: GitTreeEntry[] = [];
+      let offset = 0;
+      while (offset < object.length) {
+        const modeEnd = object.indexOf(0x20, offset);
+        const pathEnd = object.indexOf(0, modeEnd + 1);
+        const oidStart = pathEnd + 1;
+        const oidEnd = oidStart + 20;
+        if (modeEnd < 0 || pathEnd < 0 || oidEnd > object.length) throw new Error(`无法解析本地 Git Tree：${oid}`);
+        entries.push({ mode: decode(object.slice(offset, modeEnd)), path: decode(object.slice(modeEnd + 1, pathEnd)), oid: oidFromBytes(object.slice(oidStart, oidEnd)) });
+        offset = oidEnd;
+      }
+      return entries;
+    })();
+    this.treeEntriesCache.set(oid, pending);
+    while (this.treeEntriesCache.size > 2048) this.treeEntriesCache.delete(this.treeEntriesCache.keys().next().value as string);
+    void pending.catch(() => { if (this.treeEntriesCache.get(oid) === pending) this.treeEntriesCache.delete(oid); });
+    return pending;
   }
 
   async getRefs(): Promise<RepositoryRef[]> {

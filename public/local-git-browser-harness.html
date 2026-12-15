@@ -33,15 +33,18 @@
         let commits = [];
         if (verifyHistory) {
           stage = '定位有历史的 Markdown 文档';
+          const historyDiagnostics = [];
           for (const candidate of files.filter((path) => path.startsWith('docs/') && path.endsWith('.md'))) {
-            const candidateCommits = await repository.log(candidate, undefined, 10);
+            const historyResult = await repository.log(candidate, undefined, 10);
+            const candidateCommits = historyResult.commits;
+            historyDiagnostics.push({ candidate, count: candidateCommits.length });
             if (candidateCommits.length >= 2) {
               document = candidate;
               commits = candidateCommits;
               break;
             }
           }
-          if (commits.length < 2) throw new Error('测试仓库中至少需要一个有两个 Commit 的 Markdown 文件。');
+          if (commits.length < 2) throw new Error(`测试仓库中至少需要一个有两个 Commit 的 Markdown 文件。检测结果：${JSON.stringify(historyDiagnostics)}`);
         }
         stage = '读取 Markdown 文档';
         const contents = await repository.readFile(document);

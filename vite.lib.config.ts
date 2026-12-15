@@ -5,6 +5,7 @@ const peerDependencies = ['react', 'react-dom', 'react-router-dom'];
 
 export default defineConfig({
   plugins: [react()],
+  worker: { format: 'es' },
   // Worker and other emitted assets are consumed from inside an npm package,
   // not from the host application's web root.
   base: './',

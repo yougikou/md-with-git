@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import tocbot from 'tocbot';
@@ -10,7 +10,7 @@ import { parseFrontmatter } from './markdown';
 import { useResolvedAssetUrl } from './assetUrls';
 import { documentCacheKey, readMarkdownCache, readSearchIndexCache, searchIndexCacheKey, writeMarkdownCache, writeSearchIndexCache } from './cache';
 import { BitbucketProvider, getLocalFolder, GitHubProvider, LocalFolderPermissionError } from './providers';
-import type { DocumentNode, RepositoryEntry, RepositoryProvider, RepositoryRef, TreeNode } from './types';
+import type { DocumentNode, ParsedMarkdown, RepositoryEntry, RepositoryProvider, RepositoryRef, TreeNode } from './types';
 import type { ImgHTMLAttributes } from 'react';
 import { parse as parseYaml } from 'yaml';
 import { useDocsHostConfiguration, useDocsRendererRegistry } from './renderers';
@@ -24,7 +24,7 @@ import type { DocumentSearchResult } from './search';
 import { loadWorkspaceSources, saveWorkspaceSource, updateWorkspaceSource, workspaceSourceHref } from './workspaceSources';
 import type { WorkspaceSource } from './workspaceSources';
 import { activateRepositoryAccessToken } from './accessTokens';
-import { LanguageSwitcher, useI18n } from '../../i18n';
+import { LanguageSwitcher, useI18n, type Locale } from '../../i18n';
 import { BrandMark } from './Branding';
 import { ResizableMarkdownTable, resizableMarkdownTableComponents } from './ResizableMarkdownTable';
 import { MetadataPanel } from './MetadataPanel';
@@ -254,6 +254,56 @@ function YamlRendererBlock({ name, source, registry, context }: { name: string; 
   return <div className="yaml-rendered-block"><Renderer value={value} context={context} /></div>;
 }
 
+interface MarkdownDocumentProps {
+  parsed: ParsedMarkdown;
+  documentPath: string;
+  activeRef?: string;
+  historyPath: string;
+  isHistoricalVersion: boolean;
+  provider: RepositoryProvider | undefined;
+  owner: string;
+  repository: string;
+  scope?: string;
+  locale: Locale;
+  tocEntries: TocEntry[];
+  rendererRegistry: DocsRendererRegistry;
+  articleRef: RefObject<HTMLElement>;
+  historyLabel: string;
+  returnToHistoryLabel: string;
+}
+
+// Search indexing updates its progress while a repository loads. Keep those
+// parent updates from reparsing and reconciling a large Markdown AST.
+const MarkdownDocument = memo(function MarkdownDocument({ parsed, documentPath, activeRef, historyPath, isHistoricalVersion, provider, owner, repository, scope, locale, tocEntries, rendererRegistry, articleRef, historyLabel, returnToHistoryLabel }: MarkdownDocumentProps) {
+  const tocByLine = useMemo(() => new Map(tocEntries.map((entry) => [entry.line, entry])), [tocEntries]);
+  const context = { documentPath, repository, ref: activeRef, scope };
+  return <>
+    <div className="document-meta"><span>{documentPath}</span>{activeRef && <span className="ref-badge">{activeRef.slice(0, 12)}</span>}<span className="document-actions"><Link to={historyPath}>{isHistoricalVersion ? returnToHistoryLabel : historyLabel}</Link></span></div>
+    <article ref={articleRef} className="markdown-body"><h1>{parsed.title}</h1><MetadataPanel frontmatter={parsed.frontmatter} documentPath={documentPath} locale={locale} /><ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: 'warn', trust: false }]]} components={{
+      h1: () => null,
+      h2: ({ node, ...props }) => <h2 id={tocIdForNode(tocByLine, node)} {...props} />,
+      h3: ({ node, ...props }) => <h3 id={tocIdForNode(tocByLine, node)} {...props} />,
+      h4: ({ node, ...props }) => <h4 id={tocIdForNode(tocByLine, node)} {...props} />,
+      h5: ({ node, ...props }) => <h5 id={tocIdForNode(tocByLine, node)} {...props} />,
+      h6: ({ node, ...props }) => <h6 id={tocIdForNode(tocByLine, node)} {...props} />,
+      table: ({ node, children, ...props }) => <ResizableMarkdownTable key={`${documentPath}:${node?.position?.start.offset || 0}`} tableKey={`${documentPath}:${node?.position?.start.offset || 0}`} {...props}>{children}</ResizableMarkdownTable>,
+      ...resizableMarkdownTableComponents,
+      a: ({ href, children, ...props }) => <a href={href} {...props} target={href?.startsWith('http') ? '_blank' : undefined} rel={href?.startsWith('http') ? 'noreferrer' : undefined}>{children}</a>,
+      img: ({ src, alt, ...props }) => provider ? <MarkdownImage src={src} alt={alt} provider={provider} owner={owner} repository={repository} documentPath={documentPath} assetRef={activeRef} {...props} /> : null,
+      code: ({ className, children, node, ...props }) => {
+        const language = className?.replace('language-', '');
+        const meta = readCodeMeta(node);
+        const rendererName = language === 'yaml' ? rendererNameFromMeta(meta) : undefined;
+        const CodeRenderer = language ? rendererRegistry.getCodeBlockRenderer(language) : undefined;
+        const codeSource = String(children).replace(/\n$/, '');
+        if (rendererName) return <YamlRendererBlock name={rendererName} source={codeSource.trim()} registry={rendererRegistry} context={context} />;
+        if (CodeRenderer && language) return <CodeRenderer source={codeSource} language={language} meta={meta} context={context} />;
+        return <code className={`${className || ''} code-inline`} data-language={language} {...props}>{children}</code>;
+      },
+    }}>{parsed.content}</ReactMarkdown></article>
+  </>;
+});
+
 export default function DocsPage() {
   const { t, locale } = useI18n();
   const { '*': wildcard = '' } = useParams();
@@ -293,6 +343,7 @@ export default function DocsPage() {
   const [workspaceSources, setWorkspaceSources] = useState<WorkspaceSource[]>(loadWorkspaceSources);
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
   const searchWorker = useRef<Worker | null>(null);
+  const searchIndexStart = useRef<(() => void) | null>(null);
   const searchRequestId = useRef(0);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
@@ -316,7 +367,8 @@ export default function DocsPage() {
     if (sourceKind === 'local') return localProvider;
     return sourceKind === 'bitbucket' ? bitbucketProvider : githubProvider;
   }, [localProvider, sourceKind]);
-  const tocEntries = useMemo(() => source ? extractToc(parseFrontmatter(source.content).content) : [], [source]);
+  const parsed = useMemo(() => source ? parseFrontmatter(source.content) : null, [source]);
+  const tocEntries = useMemo(() => parsed ? extractToc(parsed.content) : [], [parsed]);
   useEffect(() => {
     if (sourceKind === 'github' || sourceKind === 'bitbucket') activateRepositoryAccessToken(sourceKind, owner, repository);
   }, [owner, repository, sourceKind]);
@@ -362,13 +414,25 @@ export default function DocsPage() {
     setLoading(true); setError(null); setLocalPermissionRequired(false); setSource(null);
     const loadTree = async () => {
       if (localMode === 'git' && localProvider && !(await localProvider.isGitRepository())) throw new Error('未检测到所选项目根目录中的 .git/HEAD，请重新选择 Git 项目文件夹。');
-      return provider.getRefs({ owner, repository, ref, rootPath: scope }).then(async (nextRefs) => {
+      const query = { owner, repository, ref, rootPath: scope };
+      let nextRefs: RepositoryRef[];
+      let nextEntries: RepositoryEntry[];
+      if (provider.kind === 'local') {
+        nextRefs = await provider.getRefs(query);
+        const nextRef = ref || nextRefs.find((item) => item.isDefault)?.name || nextRefs[0]?.name;
+        nextEntries = await provider.getTree({ ...query, ref: nextRef });
+      } else {
+        // Remote providers can load the tree alongside branch and tag metadata.
+        // Their default-ref lookup is shared with getRefs, so these calls avoid
+        // the old refs-then-tree network waterfall without duplicating repo info.
+        [nextRefs, nextEntries] = await Promise.all([
+          provider.getRefs(query),
+          provider.getTree(query),
+        ]);
+      }
       const nextDefault = nextRefs.find((item) => item.isDefault)?.name || nextRefs[0]?.name;
-      const nextRef = ref || nextDefault;
-      const nextEntries = await provider.getTree({ owner, repository, ref: nextRef, rootPath: scope });
       if (cancelled) return;
       setRefs(nextRefs); setDefaultRef(nextDefault); setTree(buildDocumentTree(nextEntries, scope || ''));
-      });
     };
     loadTree().catch((reason: unknown) => { if (!cancelled) { setLocalPermissionRequired(reason instanceof LocalFolderPermissionError); setError(reason instanceof Error ? reason.message : '无法读取文档空间。'); } }).finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
@@ -382,6 +446,11 @@ export default function DocsPage() {
     navigate(`/docs/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/${path.split('/').map(encodeURIComponent).join('/')}${queryString ? `?${queryString}` : ''}`);
     setSidebarOpen(false);
   }, [navigate, owner, repository, searchParams]);
+
+  const updateSearchQuery = useCallback((value: string) => {
+    setSearchQuery(value);
+    if (value.trim()) searchIndexStart.current?.();
+  }, []);
 
   const closeSidebar = useCallback(() => {
     setSidebarOpen(false);
@@ -435,11 +504,10 @@ export default function DocsPage() {
   useEffect(() => {
     if (!provider || !tree.length) return;
     let cancelled = false;
+    let started = false;
+    let indexWorker: Worker | null = null;
     const documents = flattenDocuments(tree);
     const profile = getSearchProfile();
-    const indexWorker = new Worker(new URL('./search.worker.ts', import.meta.url), { type: 'module' });
-    searchWorker.current?.terminate();
-    searchWorker.current = indexWorker;
     let cursor = 0;
     let completed = 0;
     let failed = 0;
@@ -454,9 +522,9 @@ export default function DocsPage() {
         : null
       : searchIndexCacheKey(provider.kind, owner, repository, profileKey, scope || '');
     setSearchQuery(''); setSearchResults([]); setSearchError(null); setSearchNotice(null);
-    setIndexedCount(0); setIndexTotal(documents.length); setIndexing(true);
+    setIndexedCount(0); setIndexTotal(documents.length); setIndexing(false);
 
-    indexWorker.onmessage = (event: MessageEvent<{ type: 'ready'; serialized?: string; degradedCount: number } | { type: 'results'; id: number; results: DocumentSearchResult[] }>) => {
+    const onWorkerMessage = (event: MessageEvent<{ type: 'ready'; serialized?: string; degradedCount: number } | { type: 'results'; id: number; results: DocumentSearchResult[] }>) => {
       if (cancelled) return;
       const message = event.data;
       if (message.type === 'results') {
@@ -474,10 +542,12 @@ export default function DocsPage() {
         const index = cursor++;
         const documentNode = documents[index];
         if (!documentNode) return;
+        const worker = indexWorker;
+        if (!worker) return;
         try {
           if ((documentNode.size !== undefined && documentNode.size > profile.maxFileSize) || bodyBytes >= profile.bodyBudget || bodyDocuments >= profile.maxBodyDocuments) {
             skipped += 1;
-            indexWorker.postMessage({ type: 'add', document: { path: documentNode.path, title: documentNode.title }, content: '' });
+            worker.postMessage({ type: 'add', document: { path: documentNode.path, title: documentNode.title }, content: '' });
           } else {
             await waitUntilPageIsVisible();
             if (cancelled) return;
@@ -486,16 +556,16 @@ export default function DocsPage() {
             const size = new TextEncoder().encode(content).byteLength;
             if (size > profile.maxFileSize || bodyBytes + size > profile.bodyBudget || bodyDocuments >= profile.maxBodyDocuments) {
               skipped += 1;
-              indexWorker.postMessage({ type: 'add', document: { path: documentNode.path, title: documentNode.title }, content: '' });
+              worker.postMessage({ type: 'add', document: { path: documentNode.path, title: documentNode.title }, content: '' });
             } else {
               bodyBytes += size;
               bodyDocuments += 1;
-              indexWorker.postMessage({ type: 'add', document: { path: documentNode.path, title: documentNode.title }, content });
+              worker.postMessage({ type: 'add', document: { path: documentNode.path, title: documentNode.title }, content });
             }
           }
         } catch {
           failed += 1;
-          if (!cancelled) indexWorker.postMessage({ type: 'add', document: { path: documentNode.path, title: documentNode.title }, content: '' });
+          if (!cancelled) worker.postMessage({ type: 'add', document: { path: documentNode.path, title: documentNode.title }, content: '' });
         } finally {
           completed += 1;
           if (!cancelled && (completed % 8 === 0 || completed === documents.length)) setIndexedCount(completed);
@@ -507,17 +577,31 @@ export default function DocsPage() {
         const cached = await readSearchIndexCache(cacheKey);
         if (cancelled) return;
         if (cached) {
-          indexWorker.postMessage({ type: 'load', serialized: cached });
+          indexWorker?.postMessage({ type: 'load', serialized: cached });
           return;
         }
       }
       await Promise.all(Array.from({ length: Math.min(profile.concurrency, documents.length) }, indexingWorker));
       if (cancelled) return;
       setSearchError(failed ? `${failed} 个文档读取失败，其余文档仍可搜索。` : null);
-      indexWorker.postMessage({ type: 'finish', cacheable: Boolean(cacheKey), degradedCount: failed + skipped });
+      indexWorker?.postMessage({ type: 'finish', cacheable: Boolean(cacheKey), degradedCount: failed + skipped });
     };
-    void buildIndex();
-    return () => { cancelled = true; indexWorker.terminate(); if (searchWorker.current === indexWorker) searchWorker.current = null; };
+    searchIndexStart.current = () => {
+      if (started || cancelled) return;
+      started = true;
+      setIndexing(true);
+      indexWorker = new Worker(new URL('./search.worker.ts', import.meta.url), { type: 'module' });
+      searchWorker.current?.terminate();
+      searchWorker.current = indexWorker;
+      indexWorker.onmessage = onWorkerMessage;
+      void buildIndex();
+    };
+    return () => {
+      cancelled = true;
+      searchIndexStart.current = null;
+      indexWorker?.terminate();
+      if (searchWorker.current === indexWorker) searchWorker.current = null;
+    };
   }, [activeRef, currentVersion, localId, localMode, owner, provider, repository, scope, tree]);
 
   useEffect(() => {
@@ -573,8 +657,6 @@ export default function DocsPage() {
   if (!tree.length) return <div className="docs-shell"><Topbar owner={owner} repository={repository} scope={scope} source={sourceKind} localMode={localMode} onMenu={() => setSidebarOpen(true)} /><ErrorState message={scope ? `目录 “${scope}” 中没有发现 Markdown 文件。` : '文档空间中没有发现 Markdown 文件。'} /></div>;
   if (!selectedDocument) return <div className="docs-shell"><Topbar owner={owner} repository={repository} scope={scope} source={sourceKind} localMode={localMode} onMenu={() => setSidebarOpen(true)} /><ErrorState message="找不到请求的 Markdown 文档，请从左侧目录选择一个页面。" /></div>;
 
-  const parsed = source ? parseFrontmatter(source.content) : null;
-  const tocByLine = new Map(tocEntries.map((entry) => [entry.line, entry]));
   const hasToc = viewMode === 'document' && !contentLoading && !contentError && tocEntries.length > 0;
   const viewQuery = new URLSearchParams(searchParams);
   viewQuery.delete('from');
@@ -589,8 +671,8 @@ export default function DocsPage() {
   const isHistoricalVersion = viewMode === 'document' && searchParams.get('historyVersion') === '1';
   const hideDocumentDirectory = isHistoricalVersion || viewMode === 'history' || viewMode === 'diff';
   const diffViewError = viewMode === 'diff' && (!fromRef || !toRef) ? '请在 diff URL 中提供 from 和 to 两个版本，例如 ?from=abc123&to=def456。' : diffError;
-  const viewContent = viewMode === 'history' ? <HistoryView commits={history} incomplete={historyIncomplete} loading={historyLoading} error={historyError} documentPath={selectedDocument.path} documentHref={documentHref} diffPath={diffPath} currentRef={currentVersion} sourceKind={sourceKind} /> : viewMode === 'diff' ? <DiffView diff={diff} before={comparisonBefore} after={comparisonAfter} provider={provider} owner={owner} repository={repository} documentPath={selectedDocument.path} loading={diffLoading} error={diffViewError} historyPath={historyPath} /> : contentLoading ? <div className="document-skeleton"><div /><div /><div /><div /></div> : contentError ? <div className="inline-error">{contentError}{localPermissionRequired && <button type="button" className="button button-primary" onClick={requestLocalReadPermission} disabled={localPermissionRequesting}>{localPermissionRequesting ? t('authorizing') : t('reauthorize')}</button>}</div> : !parsed ? <div className="document-skeleton"><div /><div /><div /><div /></div> : <><div className="document-meta"><span>{selectedDocument.path}</span>{activeRef && <span className="ref-badge">{activeRef.slice(0, 12)}</span>}<span className="document-actions"><Link to={historyPath}>{isHistoricalVersion ? t('returnToHistory') : t('history')}</Link></span></div><article ref={articleRef} className="markdown-body"><h1>{parsed.title}</h1><MetadataPanel frontmatter={parsed.frontmatter} documentPath={selectedDocument.path} locale={locale} /><ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: 'warn', trust: false }]]} components={{ h1: () => null, h2: ({ node, ...props }) => <h2 id={tocIdForNode(tocByLine, node)} {...props} />, h3: ({ node, ...props }) => <h3 id={tocIdForNode(tocByLine, node)} {...props} />, h4: ({ node, ...props }) => <h4 id={tocIdForNode(tocByLine, node)} {...props} />, h5: ({ node, ...props }) => <h5 id={tocIdForNode(tocByLine, node)} {...props} />, h6: ({ node, ...props }) => <h6 id={tocIdForNode(tocByLine, node)} {...props} />, table: ({ node, children, ...props }) => <ResizableMarkdownTable key={`${selectedDocument.path}:${node?.position?.start.offset || 0}`} tableKey={`${selectedDocument.path}:${node?.position?.start.offset || 0}`} {...props}>{children}</ResizableMarkdownTable>, ...resizableMarkdownTableComponents, a: ({ href, children, ...props }) => <a href={href} {...props} target={href?.startsWith('http') ? '_blank' : undefined} rel={href?.startsWith('http') ? 'noreferrer' : undefined}>{children}</a>, img: ({ src, alt, ...props }) => provider ? <MarkdownImage src={src} alt={alt} provider={provider} owner={owner} repository={repository} documentPath={selectedDocument.path} assetRef={activeRef} {...props} /> : null, code: ({ className, children, node, ...props }) => { const language = className?.replace('language-', ''); const meta = readCodeMeta(node); const rendererName = language === 'yaml' ? rendererNameFromMeta(meta) : undefined; const CodeRenderer = language ? rendererRegistry.getCodeBlockRenderer(language) : undefined; const codeSource = String(children).replace(/\n$/, ''); const context = { documentPath: selectedDocument.path, repository, ref: activeRef, scope }; if (rendererName) return <YamlRendererBlock name={rendererName} source={codeSource.trim()} registry={rendererRegistry} context={context} />; if (CodeRenderer && language) return <CodeRenderer source={codeSource} language={language} meta={meta} context={context} />; return <code className={`${className || ''} code-inline`} data-language={language} {...props}>{children}</code>; } }}>{parsed.content}</ReactMarkdown></article></>;
-  const search = { query: searchQuery, results: searchResults, indexing, indexedCount, indexTotal, error: searchError, notice: searchNotice, onQueryChange: setSearchQuery, onResultSelect: openDocument };
+  const viewContent = viewMode === 'history' ? <HistoryView commits={history} incomplete={historyIncomplete} loading={historyLoading} error={historyError} documentPath={selectedDocument.path} documentHref={documentHref} diffPath={diffPath} currentRef={currentVersion} sourceKind={sourceKind} /> : viewMode === 'diff' ? <DiffView diff={diff} before={comparisonBefore} after={comparisonAfter} provider={provider} owner={owner} repository={repository} documentPath={selectedDocument.path} loading={diffLoading} error={diffViewError} historyPath={historyPath} /> : contentLoading ? <div className="document-skeleton"><div /><div /><div /><div /></div> : contentError ? <div className="inline-error">{contentError}{localPermissionRequired && <button type="button" className="button button-primary" onClick={requestLocalReadPermission} disabled={localPermissionRequesting}>{localPermissionRequesting ? t('authorizing') : t('reauthorize')}</button>}</div> : !parsed ? <div className="document-skeleton"><div /><div /><div /><div /></div> : <MarkdownDocument parsed={parsed} documentPath={selectedDocument.path} activeRef={activeRef} historyPath={historyPath} isHistoricalVersion={isHistoricalVersion} provider={provider} owner={owner} repository={repository} scope={scope} locale={locale} tocEntries={tocEntries} rendererRegistry={rendererRegistry} articleRef={articleRef} historyLabel={t('history')} returnToHistoryLabel={t('returnToHistory')} />;
+  const search = { query: searchQuery, results: searchResults, indexing, indexedCount, indexTotal, error: searchError, notice: searchNotice, onQueryChange: updateSearchQuery, onResultSelect: openDocument };
   const documentFooter = viewMode === 'document' && !contentLoading && !contentError && parsed && <div className="document-footer"><span>Powered by Git MD Viewer</span><span className="footer-note">{refs.length > 0 ? 'Local Git · read-only' : sourceKind === 'local' ? 'Local folder · read-only' : `${sourceKind} · ${scope}`}</span></div>;
   return <div className="docs-shell"><Topbar owner={owner} repository={repository} scope={scope} source={sourceKind} localMode={localMode} showMenu={!hideDocumentDirectory} onMenu={() => setSidebarOpen(true)} menuExpanded={sidebarOpen} menuButtonRef={menuButtonRef} search={search} /><div className={`docs-layout ${!hideDocumentDirectory && sidebarOpen ? 'sidebar-visible' : ''}`}>{!hideDocumentDirectory && <><button type="button" className="sidebar-backdrop" onClick={closeSidebar} aria-label={t('closeDirectory')} /><Sidebar tree={tree} activePath={activePath} expandedPaths={expandedPaths} onNavigate={openDocument} onToggle={toggleSection} sources={workspaceSources} activeSourceId={activeSourceId} onSelectSource={selectWorkspaceSource} onClose={closeSidebar} collapsed={sidebarCollapsed} onCollapseToggle={() => setSidebarCollapsed((value) => !value)} containerRef={sidebarRef} /></>}<main className="docs-main"><div className={`document-wrap ${viewMode === 'diff' ? 'diff-document-wrap' : ''} ${hasToc ? 'has-table-of-contents' : ''} ${hasToc && tocCollapsed ? 'toc-collapsed' : ''} ${!hideDocumentDirectory && sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>{hasToc ? <div className="document-content-layout"><div className="document-content">{viewContent}{documentFooter}</div><DocumentToc collapsed={tocCollapsed} navRef={tocNavRef} onToggle={() => setTocCollapsed((value) => !value)} label={t('tocTitle')} collapseLabel={t('tocCollapse')} expandLabel={t('tocExpand')} /></div> : <>{viewContent}{documentFooter}</>}</div></main></div></div>;
 }

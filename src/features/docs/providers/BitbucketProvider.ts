@@ -35,6 +35,7 @@ export class BitbucketProvider implements RepositoryProvider {
   private readonly apiBase = 'https://api.bitbucket.org/2.0';
   private readonly treeCache = new Map<string, { value: RepositoryEntry[]; expiresAt: number }>();
   private readonly refsCache = new Map<string, { value: RepositoryRef[]; expiresAt: number }>();
+  private readonly requests = new Map<string, Promise<unknown>>();
 
   private readCache<T>(cache: Map<string, { value: T; expiresAt: number }>, key: string): T | undefined {
     const entry = cache.get(key);
@@ -60,13 +61,23 @@ export class BitbucketProvider implements RepositoryProvider {
   }
 
   private async request<T>(url: string): Promise<T> {
-    const response = await fetch(url, { headers: this.headers('application/json') });
-    if (!response.ok) {
-      if (response.status === 404) throw new Error('Bitbucket 工作区、仓库、版本或文件不存在；私有仓库请确认令牌已获授权。');
-      if (response.status === 401 || response.status === 403) throw new Error('Bitbucket 资源需要登录，或当前访问令牌没有读取权限。');
-      throw new Error(`Bitbucket API 请求失败（${response.status}）。`);
+    const token = getAccessToken('bitbucket');
+    const key = `${token ? `token:${token}` : 'public'}:${url}`;
+    let pending = this.requests.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const response = await fetch(url, { headers: { Accept: 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+        if (!response.ok) {
+          if (response.status === 404) throw new Error('Bitbucket 工作区、仓库、版本或文件不存在；私有仓库请确认令牌已获授权。');
+          if (response.status === 401 || response.status === 403) throw new Error('Bitbucket 资源需要登录，或当前访问令牌没有读取权限。');
+          throw new Error(`Bitbucket API 请求失败（${response.status}）。`);
+        }
+        return response.json() as Promise<unknown>;
+      })();
+      this.requests.set(key, pending);
+      void pending.then(() => { if (this.requests.get(key) === pending) this.requests.delete(key); }, () => { if (this.requests.get(key) === pending) this.requests.delete(key); });
     }
-    return response.json() as Promise<T>;
+    return pending as Promise<T>;
   }
 
   private async paged<T>(url: string): Promise<T[]> {
@@ -81,7 +92,13 @@ export class BitbucketProvider implements RepositoryProvider {
   }
 
   async getTree(input: TreeQuery): Promise<RepositoryEntry[]> {
-    const ref = input.ref || 'main';
+    const refsCacheKey = `${getAccessToken('bitbucket') || 'public'}:${input.owner}:${input.repository}`;
+    let knownDefault = input.ref || this.readCache(this.refsCache, refsCacheKey)?.find((item) => item.isDefault)?.name;
+    if (!knownDefault && !getAccessToken('bitbucket')) {
+      const persistedRefs = await readRepositoryMetadataCache<RepositoryRef[]>(`bitbucket:refs:${refsCacheKey}`);
+      if (persistedRefs) knownDefault = this.writeCache(this.refsCache, refsCacheKey, persistedRefs).find((item) => item.isDefault)?.name;
+    }
+    const ref = knownDefault || (await this.request<{ mainbranch?: { name?: string } }>(this.repo(input))).mainbranch?.name || 'main';
     const rootPath = input.rootPath ? `${input.rootPath.replace(/^\/+|\/+$/g, '')}/` : '';
     const cacheKey = `${getAccessToken('bitbucket') || 'public'}:${input.owner}:${input.repository}:${ref}:${rootPath}`;
     const cached = this.readCache(this.treeCache, cacheKey);

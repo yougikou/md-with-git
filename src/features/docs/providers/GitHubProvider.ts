@@ -42,32 +42,40 @@ export class GitHubProvider implements RepositoryProvider {
   private readonly rawBase = 'https://raw.githubusercontent.com';
   private readonly refsCache = new Map<string, MemoryCacheEntry<RepositoryRef[]>>();
   private readonly treeCache = new Map<string, MemoryCacheEntry<RepositoryEntry[]>>();
+  private readonly requests = new Map<string, Promise<{ value: unknown; linkHeader: string | null }>>();
 
   private headers(accept: string): HeadersInit {
     const token = getAccessToken('github');
     return { Accept: accept, ...(token ? { Authorization: `Bearer ${token}` } : {}) };
   }
 
+  private async requestPayload(url: string): Promise<{ value: unknown; linkHeader: string | null }> {
+    const token = getAccessToken('github');
+    const key = `${token ? `token:${token}` : 'public'}:${url}`;
+    let pending = this.requests.get(key);
+    if (pending) return pending;
+    pending = (async () => {
+      const response = await fetch(url, { headers: { Accept: 'application/vnd.github+json', ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+      if (!response.ok) {
+        if (response.status === 401) throw new Error('GitHub 访问令牌无效或已过期。请在设置页重新填写令牌。');
+        if (response.status === 403) throw new Error('GitHub 拒绝了请求：令牌权限不足，或 API 请求频率已达到限制。');
+        if (response.status === 404) throw new Error('仓库、版本或文件不存在；私有仓库请确认令牌已获授权。');
+        throw new Error(`GitHub API 请求失败（${response.status}）。`);
+      }
+      return { value: await response.json() as unknown, linkHeader: response.headers.get('link') };
+    })();
+    this.requests.set(key, pending);
+    void pending.then(() => { if (this.requests.get(key) === pending) this.requests.delete(key); }, () => { if (this.requests.get(key) === pending) this.requests.delete(key); });
+    return pending;
+  }
+
   private async request<T>(url: string): Promise<T> {
-    const response = await fetch(url, { headers: this.headers('application/vnd.github+json') });
-    if (!response.ok) {
-      if (response.status === 401) throw new Error('GitHub 访问令牌无效或已过期。请在设置页重新填写令牌。');
-      if (response.status === 403) throw new Error('GitHub 拒绝了请求：令牌权限不足，或 API 请求频率已达到限制。');
-      if (response.status === 404) throw new Error('仓库、版本或文件不存在；私有仓库请确认令牌已获授权。');
-      throw new Error(`GitHub API 请求失败（${response.status}）。`);
-    }
-    return response.json() as Promise<T>;
+    return (await this.requestPayload(url)).value as T;
   }
 
   private async requestPage<T>(url: string): Promise<{ value: T; next?: string }> {
-    const response = await fetch(url, { headers: this.headers('application/vnd.github+json') });
-    if (!response.ok) {
-      if (response.status === 401) throw new Error('GitHub 访问令牌无效或已过期。请在设置页重新填写令牌。');
-      if (response.status === 403) throw new Error('GitHub 拒绝了请求：令牌权限不足，或 API 请求频率已达到限制。');
-      if (response.status === 404) throw new Error('仓库、版本或文件不存在；私有仓库请确认令牌已获授权。');
-      throw new Error(`GitHub API 请求失败（${response.status}）。`);
-    }
-    return { value: await response.json() as T, next: this.nextPage(response.headers.get('link')) };
+    const response = await this.requestPayload(url);
+    return { value: response.value as T, next: this.nextPage(response.linkHeader) };
   }
 
   private nextPage(linkHeader: string | null): string | undefined {
@@ -132,7 +140,13 @@ export class GitHubProvider implements RepositoryProvider {
   }
 
   async getTree(input: TreeQuery): Promise<RepositoryEntry[]> {
-    const defaultBranch = input.ref ? input.ref : (await this.request<{ default_branch: string }>(this.repo(input))).default_branch;
+    const refsCacheKey = `${input.owner}:${input.repository}`;
+    let knownDefault = input.ref || this.readMetadataCache(this.refsCache, refsCacheKey)?.find((item) => item.isDefault)?.name;
+    if (!knownDefault && !getAccessToken('github')) {
+      const persistedRefs = await readRepositoryMetadataCache<RepositoryRef[]>(`github:refs:${refsCacheKey}`);
+      if (persistedRefs) knownDefault = this.writeMetadataCache(this.refsCache, refsCacheKey, persistedRefs, maxRefCacheEntries).find((item) => item.isDefault)?.name;
+    }
+    const defaultBranch = knownDefault || (await this.request<{ default_branch: string }>(this.repo(input))).default_branch;
     const rootPath = input.rootPath?.replace(/^\/+|\/+$/g, '');
     const cacheKey = `${input.owner}:${input.repository}:${defaultBranch}:${rootPath || ''}`;
     const cached = this.readMetadataCache(this.treeCache, cacheKey);
